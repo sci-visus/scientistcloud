@@ -473,12 +473,12 @@ def _banner(name):
 _PURPLE = "#4E477F"
 _DEFAULT_CONTROL = "offset"
 _CONTROL_TABS = (
-    ("direction", "Direction"),
+    ("window", "Value range"),
     ("offset", "Offset"),
     ("time", "Time"),
     ("quality", "Quality"),
     ("palette", "Palette"),
-    ("window", "Value range"),
+    ("direction", "Direction"),
     ("depth-axis", "Depth axis"),
     ("volume-quality", "Volume detail"),
     ("streamlines", "Streamlines"),
