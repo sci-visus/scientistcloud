@@ -82,6 +82,8 @@ except ImportError:
 
 
 PORT = int(os.environ.get("DASHBOARD_PORT", "8065"))
+_LOCAL_DEV = os.getenv("SC_DASHBOARD_LOCAL_DEV", "").lower() in ("1", "true", "yes")
+_LOCAL_DATASET = os.getenv("LOCAL_BASE_DIR", "").strip()
 # The slice follows the quality slider. The 3D read stays at this level:
 # coarser than -6 collapses the depth axis and those samples miss the value window.
 VOLUME_QUALITY = -6
@@ -112,11 +114,13 @@ class _Cache:
 
 CACHE = _Cache()
 server = Flask(__name__)
+# Local runs have no nginx prefix, so the page and its scripts share one path.
+_REQUEST_PREFIX = "/VolumeExplorer/" if _LOCAL_DEV else "/dashboard/VolumeExplorer/"
 app = Dash(
     __name__,
     server=server,
     routes_pathname_prefix="/VolumeExplorer/",
-    requests_pathname_prefix="/dashboard/VolumeExplorer/",
+    requests_pathname_prefix=_REQUEST_PREFIX,
 )
 app.config.suppress_callback_exceptions = True
 app.title = "Volume Explorer"
@@ -164,9 +168,36 @@ def _timesteps(db):
     return cleaned or [0]
 
 
+def _local_idx_path(path):
+    """An idx file, or the only idx inside a directory."""
+    path = os.path.abspath(os.path.expanduser(path))
+    if os.path.isfile(path):
+        return path
+    if not os.path.isdir(path):
+        raise RuntimeError(f"Local dataset not found: {path}")
+    idx_files = sorted(
+        os.path.join(path, name)
+        for name in os.listdir(path)
+        if name.endswith(".idx") and not name.startswith(".")
+    )
+    if len(idx_files) == 1:
+        return idx_files[0]
+    if not idx_files:
+        raise RuntimeError(f"No .idx file in {path}")
+    names = ", ".join(os.path.basename(item) for item in idx_files)
+    raise RuntimeError(f"More than one .idx file in {path}: {names}")
+
+
 def _open_dataset(search):
     uuid, server_flag, name = _query(search)
-    if not uuid:
+    local_path = ""
+    if _LOCAL_DEV and _LOCAL_DATASET:
+        local_path = _local_idx_path(_LOCAL_DATASET)
+        if not uuid:
+            uuid = "local"
+        if not name:
+            name = os.path.splitext(os.path.basename(local_path))[0]
+    elif not uuid:
         raise RuntimeError("Open a dataset from the ScientistCloud portal.")
     target = resolve_openvisus_load_target(
         portal_uuid=uuid,
@@ -174,6 +205,7 @@ def _open_dataset(search):
         name=name or "",
         collection=COLLECTION,
         deploy_server=DEPLOY_SERVER,
+        local_dev_path=local_path or None,
         log=print,
     )
     if CACHE.url != target.load_url or CACHE.db is None:
@@ -475,22 +507,17 @@ def _tab_style(active):
 
 
 def _panel_style(active):
-    # Hidden panels stay laid out (visibility, not display:none) so Dash
-    # sliders measure a real width before the user selects them.
+    # display:none, not visibility:hidden. Slider tooltips force themselves
+    # visible and would otherwise float over the control that is showing.
     return {
         "boxSizing": "border-box",
-        "display": "flex",
+        "display": "flex" if active else "none",
         "flexDirection": "column",
         "justifyContent": "center",
-        "gap": "2px",
+        "gap": "4px",
         "width": "100%",
-        "minHeight": "120px",
-        "padding": "8px 12px",
-        "visibility": "visible" if active else "hidden",
-        "position": "relative" if active else "absolute",
-        "top": "0",
-        "left": "0",
-        "pointerEvents": "auto" if active else "none",
+        "minHeight": "112px",
+        "padding": "10px 14px 14px",
     }
 
 
@@ -544,12 +571,13 @@ function(_clicks) {
     if (index && Object.prototype.hasOwnProperty.call(styles, index)) {
         active = index;
     }
+    setTimeout(function () { window.dispatchEvent(new Event("resize")); }, 30);
     return styles[active];
 }
 """ % (json.dumps(_STYLE_BY_TAB), json.dumps(_DEFAULT_CONTROL))
 
 
-app.layout = html.Div([
+app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color": "#222"}, children=[
     dcc.Location(id="url", refresh=False),
     dcc.Store(id="meta"),
     dcc.Store(id="transect-points"),
@@ -559,58 +587,161 @@ app.layout = html.Div([
     dcc.Store(id="depth-box"),
     html.Div(id="banner"),
     html.Div(id="status", style={"margin": "8px 16px", "color": "#444"}),
-    html.Div(style={"display": "flex", "flexWrap": "wrap", "gap": "8px", "alignItems": "end", "margin": "4px 12px"}, children=[
-        html.Div([
-            html.Label("Direction"),
-            dcc.Dropdown(
-                id="direction",
-                options=[{"label": "X", "value": 0}, {"label": "Y", "value": 1}, {"label": "Z", "value": 2}],
-                value=2,
-                clearable=False,
-                style={"width": "90px"},
+    html.Div(
+        style={
+            "display": "flex",
+            "flexWrap": "wrap",
+            "gap": "8px",
+            "alignItems": "center",
+            "margin": "8px 12px 6px",
+        },
+        children=[
+            html.Div(
+                style={"display": "flex", "flex": "1", "flexWrap": "wrap", "gap": "6px"},
+                children=[
+                    html.Button(
+                        label,
+                        id={"type": "control-tab", "index": key},
+                        n_clicks=0,
+                        type="button",
+                        style=_tab_style(key == _DEFAULT_CONTROL),
+                    )
+                    for key, label in _CONTROL_TABS
+                ],
             ),
-        ]),
-        html.Div([
-            html.Label("Offset"),
-            dcc.Slider(
-                id="offset",
-                min=0,
-                max=1,
-                step=1,
-                value=0,
-                marks={0: "0", 1: "1"},
-                tooltip={"placement": "bottom", "always_visible": True},
-                updatemode="mouseup",
+            html.Button(
+                "Save as default view",
+                id="save-view",
+                n_clicks=0,
+                type="button",
+                style=_save_style(False),
             ),
-            html.Div(id="offset-caption", style={"color": "#666", "fontSize": "12px", "marginTop": "2px"}),
-        ], style={"minWidth": "240px", "flex": "1"}),
-        html.Div([
-            html.Label("Time"),
-            dcc.Slider(id="time", min=0, max=0, step=1, value=0),
-        ], style={"minWidth": "180px", "flex": "1"}),
-        html.Div([
-            html.Label("Quality"),
-            dcc.Slider(id="quality", min=-8, max=0, step=1, value=-6, marks={-8: "-8", -6: "-6", -3: "-3", 0: "0"}),
-        ], style={"minWidth": "160px"}),
-        html.Div([
-            html.Label("Palette"),
-            dcc.Dropdown(
-                id="palette",
-                options=[{"label": name, "value": name} for name in PALETTES],
-                value="Viridis",
-                clearable=False,
-                style={"width": "140px"},
-            ),
-        ]),
-        html.Div([
-            html.Button("Save as default view", id="save-view", n_clicks=0, style={"display": "none"}),
-            html.Span(id="save-status", style={"marginLeft": "8px"}),
-        ]),
-    ]),
-    html.Div(style={"margin": "0 12px 6px"}, children=[
-        html.Label("Value range — drag the slider, or brush a span on the scalar-range plot"),
-        dcc.RangeSlider(id="window", min=0, max=1, value=[0, 1], step=0.01, allowCross=False),
-    ]),
+            html.Span(id="save-status", style={"marginLeft": "8px", "fontSize": "13px", "color": "#333"}),
+        ],
+    ),
+    html.Div(
+        style={
+            "position": "relative",
+            "margin": "0 12px 10px",
+            "background": "#f6f4fb",
+            "border": "1px solid #d9d4ea",
+            "borderTop": "3px solid #4E477F",
+            "borderRadius": "6px",
+        },
+        children=[
+            html.Div([
+                html.Label("Slice direction", style=_LABEL),
+                dcc.Dropdown(
+                    id="direction",
+                    options=[{"label": "X", "value": 0}, {"label": "Y", "value": 1}, {"label": "Z", "value": 2}],
+                    value=2,
+                    clearable=False,
+                    style={"width": "220px"},
+                ),
+            ], id="panel-direction", style=_panel_style(False)),
+            html.Div([
+                html.Div([
+                    html.Label("Offset", style=_LABEL),
+                    html.Div(id="offset-caption", style={**_HINT, "marginTop": "0"}),
+                ], style={"display": "flex", "justifyContent": "space-between", "gap": "12px", "alignItems": "baseline"}),
+                dcc.Slider(
+                    id="offset",
+                    min=0,
+                    max=1,
+                    step=1,
+                    value=0,
+                    marks={0: "0", 1: "1"},
+                    tooltip={"placement": "bottom", "always_visible": True},
+                    updatemode="mouseup",
+                ),
+            ], id="panel-offset", style=_panel_style(_DEFAULT_CONTROL == "offset")),
+            html.Div([
+                html.Label("Time", style=_LABEL),
+                dcc.Slider(
+                    id="time",
+                    min=0,
+                    max=0,
+                    step=1,
+                    value=0,
+                    tooltip={"placement": "bottom", "always_visible": True},
+                ),
+            ], id="panel-time", style=_panel_style(False)),
+            html.Div([
+                html.Label("Slice quality", style=_LABEL),
+                dcc.Slider(
+                    id="quality",
+                    min=-8,
+                    max=0,
+                    step=1,
+                    value=-6,
+                    marks={-8: "-8", -6: "-6", -3: "-3", 0: "0"},
+                    tooltip={"placement": "top", "always_visible": True},
+                ),
+            ], id="panel-quality", style=_panel_style(False)),
+            html.Div([
+                html.Label("Palette", style=_LABEL),
+                dcc.Dropdown(
+                    id="palette",
+                    options=[{"label": name, "value": name} for name in PALETTES],
+                    value="Viridis",
+                    clearable=False,
+                    style={"width": "220px"},
+                ),
+            ], id="panel-palette", style=_panel_style(False)),
+            html.Div([
+                html.Div([
+                    html.Label("Value range", style=_LABEL),
+                    html.Div(
+                        "Drag the handles, or brush a span on the scalar-range plot.",
+                        style={**_HINT, "marginTop": "0"},
+                    ),
+                ], style={"display": "flex", "justifyContent": "space-between", "gap": "12px", "alignItems": "baseline"}),
+                dcc.RangeSlider(
+                    id="window",
+                    min=0,
+                    max=1,
+                    value=[0, 1],
+                    step=0.01,
+                    marks=None,
+                    allowCross=False,
+                    tooltip={"placement": "bottom", "always_visible": True},
+                ),
+            ], id="panel-window", style=_panel_style(False)),
+            html.Div([
+                html.Label("Depth axis", style=_LABEL),
+                dcc.Dropdown(
+                    id="depth-axis",
+                    options=[{"label": "X", "value": 0}, {"label": "Y", "value": 1}, {"label": "Z", "value": 2}],
+                    value=2,
+                    clearable=False,
+                    style={"width": "220px"},
+                ),
+            ], id="panel-depth-axis", style=_panel_style(False)),
+            html.Div([
+                html.Label("Volume detail", style=_LABEL),
+                dcc.Slider(
+                    id="volume-quality",
+                    min=-8,
+                    max=0,
+                    step=1,
+                    value=-4,
+                    marks={-8: "coarse", -4: "-4", 0: "fine"},
+                    tooltip={"placement": "top", "always_visible": True},
+                    updatemode="mouseup",
+                ),
+            ], id="panel-volume-quality", style=_panel_style(False)),
+            html.Div([
+                html.Label("Streamlines", style=_LABEL),
+                dcc.Checklist(
+                    id="streamlines",
+                    options=[{"label": " Draw from the line on the slice (or a center rake)", "value": "on"}],
+                    value=[],
+                    style={"marginTop": "4px"},
+                ),
+                html.Div(id="stream-note", style=_HINT),
+            ], id="panel-streamlines", style=_panel_style(False)),
+        ],
+    ),
     html.Div(style={
         "display": "grid",
         "gridTemplateColumns": "1.15fr 1fr",
@@ -650,42 +781,18 @@ app.layout = html.Div([
                 figure=_empty_figure("Scalar range"),
                 config={"displaylogo": False, "scrollZoom": False},
             ),
-            html.Div(style={"display": "flex", "gap": "12px", "alignItems": "end", "margin": "0 8px 4px"}, children=[
-                html.Div([
-                    html.Label("Depth axis"),
-                    dcc.Dropdown(
-                        id="depth-axis",
-                        options=[{"label": "X", "value": 0}, {"label": "Y", "value": 1}, {"label": "Z", "value": 2}],
-                        value=2,
-                        clearable=False,
-                        style={"width": "88px"},
-                    ),
-                ]),
-                html.Div([
-                    html.Label("Volume detail"),
-                    dcc.Slider(
-                        id="volume-quality",
-                        min=-8,
-                        max=0,
-                        step=1,
-                        value=-4,
-                        marks={-8: "coarse", -4: "-4", 0: "fine"},
-                        tooltip={"placement": "bottom", "always_visible": False},
-                        updatemode="mouseup",
-                    ),
-                ], style={"flex": "1", "minWidth": "160px"}),
-            ]),
             html.Div(id="volume-pane"),
-            dcc.Checklist(
-                id="streamlines",
-                options=[{"label": " Streamlines from the drawn line (or a center rake)", "value": "on"}],
-                value=[],
-                style={"margin": "4px 8px 0"},
-            ),
-            html.Div(id="stream-note", style={"color": "#666", "fontSize": "12px", "margin": "0 8px 8px"}),
         ]),
     ]),
 ])
+
+
+# Local to the browser so a volume read cannot delay switching controls.
+app.clientside_callback(
+    _SWITCH_CONTROL,
+    _control_outputs(),
+    Input({"type": "control-tab", "index": ALL}, "n_clicks"),
+)
 
 
 @server.route("/health")
@@ -722,7 +829,6 @@ def check_auth():
     Input("url", "search"),
 )
 def load_dataset(search):
-    hidden = {"display": "none"}
     try:
         uuid, name, prefs = _open_dataset(search)
     except Exception as ex:
@@ -735,7 +841,7 @@ def load_dataset(search):
             0, 0, 0, True,
             "Viridis",
             0, 1, 0.01, [0, 1],
-            hidden,
+            _save_style(False),
             "",
         )
     direction = int(prefs.get("direction", 2)) if int(prefs.get("direction", 2) or 2) in (0, 1, 2) else 2
@@ -794,7 +900,7 @@ def load_dataset(search):
         slider_max,
         step,
         [vmin, vmax],
-        {} if can_save else hidden,
+        _save_style(can_save),
         velocity_note,
     )
 
