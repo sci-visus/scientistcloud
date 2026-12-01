@@ -52,9 +52,13 @@ try {
         $section = $_GET['section'] ?? 'resources';
         if ($section === 'resources') {
             $storage = portal_mongo_call(['op' => 'storage_summary']);
+            $quota = getenv('SC_LOCAL_QUOTA_BYTES');
+            $rate = getenv('SC_S3_USD_PER_TB_MONTH');
             admin_json(200, [
                 'success' => true,
                 'disk' => portal_disk_summary(),
+                'quota_bytes' => ($quota !== false && $quota !== '') ? (int) $quota : (100 * 1024 * 1024 * 1024),
+                'usd_per_tb_month' => ($rate !== false && $rate !== '') ? (float) $rate : 10,
                 'users' => $storage['users'] ?? [],
                 'teams' => $storage['teams'] ?? [],
             ]);
@@ -102,6 +106,31 @@ try {
         admin_json(400, ['success' => false, 'error' => 'Invalid JSON body']);
     }
     $action = $body['action'] ?? '';
+    if ($action === 'save_user_s3') {
+        require_once(__DIR__ . '/../includes/sclib_client.php');
+        $target = strtolower(trim((string) ($body['user_email'] ?? '')));
+        if ($target === '' || !filter_var($target, FILTER_VALIDATE_EMAIL)) {
+            admin_json(400, ['success' => false, 'error' => 'A user email is required']);
+        }
+        $payload = [
+            'user_email' => $target,
+            'endpoint' => $body['endpoint'] ?? '',
+            'region' => $body['region'] ?? '',
+            'bucket' => $body['bucket'] ?? '',
+            'prefix' => $body['prefix'] ?? '',
+            'access_key_id' => $body['access_key_id'] ?? '',
+        ];
+        $secret = $body['secret_access_key'] ?? '';
+        if (is_string($secret) && $secret !== '') {
+            $payload['secret_access_key'] = $secret;
+        }
+        try {
+            $saved = getSCLibClient()->makeRequest('/api/v1/user/s3-settings', 'PUT', $payload);
+        } catch (Exception $e) {
+            admin_json(502, ['success' => false, 'error' => $e->getMessage()]);
+        }
+        admin_json(200, ['success' => true, 's3' => $saved['s3'] ?? []]);
+    }
     if ($action === 'save_allocation') {
         $saved = portal_mongo_call([
             'op' => 'allocation_save',

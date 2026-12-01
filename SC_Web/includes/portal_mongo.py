@@ -376,20 +376,29 @@ def _dataset_groups(db) -> tuple[dict, dict, list]:
             "file_size": 1,
             "size_bytes": 1,
             "shared_with": 1,
+            "storage_backend": 1,
+            "s3_verify": 1,
         },
     )
     for doc in cursor:
         docs.append(doc)
         nbytes = _gb_to_bytes(doc)
+        on_s3 = (doc.get("storage_backend") == "s3" and doc.get("s3_verify"))
         owner = _owner_email(doc)
         if owner:
-            bucket = by_user.setdefault(owner, {"user_email": owner, "bytes": 0, "datasets": 0})
+            bucket = by_user.setdefault(owner, {
+                "user_email": owner, "bytes": 0, "local_bytes": 0, "s3_bytes": 0, "datasets": 0,
+            })
             bucket["bytes"] += nbytes
+            bucket["s3_bytes" if on_s3 else "local_bytes"] += nbytes
             bucket["datasets"] += 1
         team = doc.get("team_uuid") or doc.get("team_id") or ""
         if isinstance(team, str) and team:
-            tb = by_team.setdefault(team, {"team_uuid": team, "bytes": 0, "datasets": 0})
+            tb = by_team.setdefault(team, {
+                "team_uuid": team, "bytes": 0, "local_bytes": 0, "s3_bytes": 0, "datasets": 0,
+            })
             tb["bytes"] += nbytes
+            tb["s3_bytes" if on_s3 else "local_bytes"] += nbytes
             tb["datasets"] += 1
     return by_user, by_team, docs
 
@@ -476,6 +485,7 @@ def access_summary(db, _cmd: dict) -> dict:
                 "team_uuid": doc.get("team_uuid") or doc.get("team_id") or "",
                 "access": state,
                 "bytes": _gb_to_bytes(doc),
+                "storage": "s3" if (doc.get("storage_backend") == "s3" and doc.get("s3_verify")) else "local",
             })
     return {"counts": counts, "datasets": listing, "truncated": len(docs) > len(listing)}
 

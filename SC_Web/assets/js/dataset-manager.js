@@ -176,6 +176,15 @@ class DatasetManager {
                 this.shareDataset(e.target.closest('[data-action="share"]').dataset.datasetId);
             }
             
+            if (e.target.closest('[data-action="move-to-s3"]')) {
+                e.preventDefault();
+                const moveButton = e.target.closest('[data-action="move-to-s3"]');
+                const moveId = moveButton.dataset.datasetId || moveButton.getAttribute('data-dataset-id');
+                if (moveId) {
+                    this.openS3Move(moveId);
+                }
+                return;
+            }
             if (e.target.closest('[data-action="delete"]')) {
                 e.preventDefault();
                 const deleteButton = e.target.closest('[data-action="delete"]');
@@ -2279,6 +2288,9 @@ class DatasetManager {
         `;
         const ownerActionButtons = isOwner ? `
                         ${shareButton}
+                        <button type="button" class="btn btn-sm btn-outline-primary" data-action="move-to-s3" data-dataset-id="${dataset.id || dataset.uuid}" title="Move this dataset to S3">
+                            <i class="fas fa-cloud-upload-alt"></i> <span class="btn-label">Move to S3</span>
+                        </button>
                         <button type="button" class="btn btn-sm btn-outline-primary" data-action="delete" data-dataset-id="${dataset.id || dataset.uuid}" title="Delete">
                             <i class="fas fa-trash"></i> <span class="btn-label">Delete</span>
                         </button>
@@ -4650,6 +4662,127 @@ class DatasetManager {
             // Restore button
             buttonElement.disabled = false;
             buttonElement.innerHTML = originalHTML;
+        }
+    }
+
+    async openS3Move(datasetId) {
+        const panel = document.getElementById('datasetDetails') || document.querySelector('.dataset-details');
+        const host = document.createElement('div');
+        host.className = 'border rounded p-3 my-3';
+        host.innerHTML = '<div class="text-muted">Loading S3 rate…</div>';
+        if (panel) {
+            panel.prepend(host);
+        }
+        const fail = (message) => {
+            host.innerHTML = `<div class="alert alert-danger mb-0">${this.escapeHtml(message)}</div>`;
+        };
+        try {
+            const quoteResponse = await fetch(`${getApiBasePath()}/dataset-s3.php?dataset=${encodeURIComponent(datasetId)}`, { credentials: 'same-origin' });
+            const quote = await quoteResponse.json();
+            if (!quoteResponse.ok || quote.success === false) {
+                fail(quote.error || 'Could not load the storage rate');
+                return;
+            }
+            const billing = quote.dataset?.billing || quote.billing || {};
+            const settingsResponse = await fetch(`${getApiBasePath()}/user-s3-settings.php`, { credentials: 'same-origin' });
+            const settingsPayload = await settingsResponse.json();
+            const s3 = settingsPayload.s3 || {};
+            const price = billing.usd_per_tb_month ?? 10;
+            const estimate = billing.estimated_monthly_usd ?? 0;
+            host.innerHTML = `
+                <h6>Move to S3</h6>
+                <p class="mb-2">Rate <strong>$${Number(price).toFixed(2)} / TB / month</strong>.
+                    This dataset is about ${this.escapeHtml(String(billing.local_bytes ?? ''))} bytes locally,
+                    estimated <strong>$${Number(estimate).toFixed(2)} / month</strong>.</p>
+                <p class="mb-2">Destination ${this.escapeHtml(s3.endpoint || billing.endpoint || '(not set)')}
+                    bucket ${this.escapeHtml(s3.bucket || billing.bucket || '(not set)')}.
+                    ${s3.has_secret ? 'A secret is saved.' : 'No secret is saved yet.'}</p>
+                <form class="row g-2">
+                    <div class="col-md-6"><input class="form-control" name="endpoint" placeholder="Endpoint" value="${this.escapeHtml(s3.endpoint || '')}"></div>
+                    <div class="col-md-3"><input class="form-control" name="region" placeholder="Region" value="${this.escapeHtml(s3.region || '')}"></div>
+                    <div class="col-md-3"><input class="form-control" name="bucket" placeholder="Bucket" value="${this.escapeHtml(s3.bucket || '')}"></div>
+                    <div class="col-md-4"><input class="form-control" name="prefix" placeholder="Prefix" value="${this.escapeHtml(s3.prefix || '')}"></div>
+                    <div class="col-md-4"><input class="form-control" name="access_key_id" placeholder="Access key id" autocomplete="off" value="${this.escapeHtml(s3.access_key_id || '')}"></div>
+                    <div class="col-md-4"><input class="form-control" name="secret_access_key" type="password" placeholder="Secret (leave blank to keep)" autocomplete="new-password"></div>
+                    <div class="col-12">
+                        <button type="button" class="btn btn-outline-primary btn-sm" data-s3="save">Save settings</button>
+                        <button type="button" class="btn btn-primary btn-sm" data-s3="accept">Accept rate and move</button>
+                        <button type="button" class="btn btn-outline-danger btn-sm" data-s3="abort">Discard partial S3 copy</button>
+                    </div>
+                    <div class="col-12"><span data-s3="status"></span></div>
+                </form>`;
+            const status = host.querySelector('[data-s3="status"]');
+            const fields = () => {
+                const data = new FormData(host.querySelector('form'));
+                return {
+                    endpoint: data.get('endpoint'),
+                    region: data.get('region'),
+                    bucket: data.get('bucket'),
+                    prefix: data.get('prefix'),
+                    access_key_id: data.get('access_key_id'),
+                    secret_access_key: data.get('secret_access_key'),
+                };
+            };
+            host.querySelector('[data-s3="save"]').addEventListener('click', async () => {
+                status.textContent = 'Saving…';
+                const response = await fetch(`${getApiBasePath()}/user-s3-settings.php`, {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(fields()),
+                });
+                const saved = await response.json();
+                status.textContent = response.ok ? 'Settings saved. The secret is not shown again.' : (saved.error || 'Save failed');
+            });
+            host.querySelector('[data-s3="accept"]').addEventListener('click', async () => {
+                status.textContent = 'Saving settings…';
+                const save = await fetch(`${getApiBasePath()}/user-s3-settings.php`, {
+                    method: 'PUT',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(fields()),
+                });
+                if (!save.ok) {
+                    const saved = await save.json();
+                    status.textContent = saved.error || 'Save failed';
+                    return;
+                }
+                const consent = await fetch(`${getApiBasePath()}/dataset-s3.php?dataset=${encodeURIComponent(datasetId)}`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'consent' }),
+                });
+                const consentBody = await consent.json();
+                if (!consent.ok) {
+                    status.textContent = consentBody.error || 'Could not record acceptance';
+                    return;
+                }
+                const move = await fetch(`${getApiBasePath()}/dataset-s3.php?dataset=${encodeURIComponent(datasetId)}`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'move' }),
+                });
+                const moveBody = await move.json();
+                status.textContent = move.ok
+                    ? 'Move queued. Local files stay until every file is verified on S3.'
+                    : (moveBody.error || 'Move was not queued');
+            });
+            host.querySelector('[data-s3="abort"]').addEventListener('click', async () => {
+                const abort = await fetch(`${getApiBasePath()}/dataset-s3.php?dataset=${encodeURIComponent(datasetId)}`, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'abort' }),
+                });
+                const abortBody = await abort.json();
+                status.textContent = abort.ok
+                    ? 'Partial S3 objects for this move were deleted. Server files were not touched.'
+                    : (abortBody.error || 'Abort failed');
+            });
+        } catch (error) {
+            fail(error.message || 'Could not open the S3 move');
         }
     }
 

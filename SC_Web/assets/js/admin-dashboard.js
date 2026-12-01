@@ -129,6 +129,7 @@ class AdminDashboard {
             if (this.section === 'resources') {
                 const data = await this.get('resources');
                 body.innerHTML = this.resourcesHtml(data);
+                this.bindS3Form();
                 return;
             }
             if (this.section === 'allocations') {
@@ -255,15 +256,79 @@ class AdminDashboard {
 
     resourcesHtml(data) {
         const disk = data.disk || {};
+        const rate = Number(data.usd_per_tb_month);
+        const price = Number.isFinite(rate) ? rate : 10;
+        const quota = data.quota_bytes;
+        const rows = (data.users || []).map((row) => {
+            const local = Number(row.local_bytes || 0);
+            const estimate = (local / 1e12) * price;
+            return `<tr>
+                <td>${this.escape(row.user_email)}</td>
+                <td>${row.datasets}</td>
+                <td>${this.formatBytes(local)}</td>
+                <td>${this.formatBytes(row.s3_bytes || 0)}</td>
+                <td>${this.formatBytes(quota)}</td>
+                <td>${this.formatMoney(estimate)}</td>
+            </tr>`;
+        }).join('');
         return `
             <p>Data volume ${this.escape(disk.path || 'not mounted')}:
                 ${this.formatBytes(disk.used_bytes)} used,
                 ${this.formatBytes(disk.free_bytes)} free,
-                ${this.formatBytes(disk.total_bytes)} capacity.</p>
+                ${this.formatBytes(disk.total_bytes)} capacity.
+                Local quota ${this.formatBytes(quota)} per user.
+                S3 rate ${this.formatMoney(price)} per TB-month.</p>
             <h6>By user</h6>
-            ${this.byteTable(data.users || [], (row) => this.escape(row.user_email), (row) => row.datasets)}
+            <div class="table-responsive"><table class="table table-sm"><thead><tr>
+                <th>Email</th><th>Datasets</th><th>Local</th><th>On S3</th><th>Quota</th><th>Local at $10/TB</th>
+            </tr></thead><tbody>${rows || '<tr><td colspan="6">None</td></tr>'}</tbody></table></div>
+            <h6 class="mt-3">S3 destination for a user</h6>
+            <p class="text-muted">The secret is saved in the database and is not shown again. Leave it blank to keep the current secret.</p>
+            <form id="adminS3Form" class="row g-2 align-items-end mb-3">
+                <div class="col-md-4"><label class="form-label">User email</label><input class="form-control" name="user_email" type="email" required></div>
+                <div class="col-md-4"><label class="form-label">Endpoint</label><input class="form-control" name="endpoint" placeholder="https://s3.example"></div>
+                <div class="col-md-2"><label class="form-label">Region</label><input class="form-control" name="region"></div>
+                <div class="col-md-2"><label class="form-label">Bucket</label><input class="form-control" name="bucket"></div>
+                <div class="col-md-3"><label class="form-label">Prefix</label><input class="form-control" name="prefix"></div>
+                <div class="col-md-3"><label class="form-label">Access key id</label><input class="form-control" name="access_key_id" autocomplete="off"></div>
+                <div class="col-md-4"><label class="form-label">Secret</label><input class="form-control" name="secret_access_key" type="password" autocomplete="new-password"></div>
+                <div class="col-md-2"><button class="btn btn-primary" type="submit">Save S3</button></div>
+                <div class="col-12"><span id="adminS3Status"></span></div>
+            </form>
             <h6 class="mt-3">By team</h6>
             ${this.byteTable(data.teams || [], (row) => this.escape(row.team_name || row.team_uuid), (row) => row.datasets)}`;
+    }
+
+    bindS3Form() {
+        const form = document.getElementById('adminS3Form');
+        if (!form) {
+            return;
+        }
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const status = document.getElementById('adminS3Status');
+            const data = new FormData(form);
+            try {
+                await this.post({
+                    action: 'save_user_s3',
+                    user_email: data.get('user_email'),
+                    endpoint: data.get('endpoint'),
+                    region: data.get('region'),
+                    bucket: data.get('bucket'),
+                    prefix: data.get('prefix'),
+                    access_key_id: data.get('access_key_id'),
+                    secret_access_key: data.get('secret_access_key'),
+                });
+                if (status) {
+                    status.textContent = 'Saved. The secret is stored and is not shown again.';
+                }
+                form.querySelector('[name="secret_access_key"]').value = '';
+            } catch (error) {
+                if (status) {
+                    status.textContent = error.message;
+                }
+            }
+        });
     }
 
     byteTable(rows, label, count) {
@@ -392,13 +457,14 @@ class AdminDashboard {
             <td>${this.escape(row.access)}</td>
             <td>${this.escape(row.owner_email)}</td>
             <td>${this.formatBytes(row.bytes)}</td>
+            <td>${this.escape(row.storage || 'local')}</td>
         </tr>`).join('');
         return `
             <p>Public ${counts.public || 0} · Shared ${counts.shared || 0} · Private ${counts.private || 0}
             ${data.truncated ? ' · list shows the first 300 datasets' : ''}</p>
             <div class="table-responsive"><table class="table table-sm"><thead><tr>
-                <th>Dataset</th><th>Access</th><th>Owner</th><th>Size</th>
-            </tr></thead><tbody>${rows || '<tr><td colspan="4">None</td></tr>'}</tbody></table></div>`;
+                <th>Dataset</th><th>Access</th><th>Owner</th><th>Size</th><th>Where</th>
+            </tr></thead><tbody>${rows || '<tr><td colspan="5">None</td></tr>'}</tbody></table></div>`;
     }
 
     workflowsHtml() {

@@ -10,12 +10,13 @@ One OpenVisus dataset, one transfer-function window:
 """
 from __future__ import annotations
 
+import json
 import os
 import traceback
 from urllib.parse import parse_qs, unquote
 
 import numpy as np
-from dash import Dash, Input, Output, Patch, State, ctx, dcc, html, no_update
+from dash import ALL, Dash, Input, Output, Patch, State, ctx, dcc, html, no_update
 from flask import Flask, jsonify, request
 import plotly.graph_objects as go
 
@@ -436,6 +437,116 @@ def _banner(name):
         "padding": "10px 16px",
         "fontWeight": "600",
     })
+
+
+_PURPLE = "#4E477F"
+_DEFAULT_CONTROL = "offset"
+_CONTROL_TABS = (
+    ("direction", "Direction"),
+    ("offset", "Offset"),
+    ("time", "Time"),
+    ("quality", "Quality"),
+    ("palette", "Palette"),
+    ("window", "Value range"),
+    ("depth-axis", "Depth axis"),
+    ("volume-quality", "Volume detail"),
+    ("streamlines", "Streamlines"),
+)
+_LABEL = {"fontSize": "12px", "fontWeight": "600", "color": "#3d3766"}
+_HINT = {"color": "#666", "fontSize": "12px", "marginTop": "2px"}
+
+
+def _tab_style(active):
+    return {
+        "flex": "1 1 120px",
+        "minWidth": "120px",
+        "border": f"1px solid {_PURPLE}",
+        "borderRadius": "4px",
+        "padding": "8px 10px",
+        "cursor": "pointer",
+        "fontSize": "13px",
+        "fontWeight": "600",
+        "lineHeight": "1.2",
+        "textAlign": "center",
+        "whiteSpace": "nowrap",
+        "background": _PURPLE if active else "white",
+        "color": "white" if active else _PURPLE,
+    }
+
+
+def _panel_style(active):
+    # Hidden panels stay laid out (visibility, not display:none) so Dash
+    # sliders measure a real width before the user selects them.
+    return {
+        "boxSizing": "border-box",
+        "display": "flex",
+        "flexDirection": "column",
+        "justifyContent": "center",
+        "gap": "2px",
+        "width": "100%",
+        "minHeight": "120px",
+        "padding": "8px 12px",
+        "visibility": "visible" if active else "hidden",
+        "position": "relative" if active else "absolute",
+        "top": "0",
+        "left": "0",
+        "pointerEvents": "auto" if active else "none",
+    }
+
+
+def _save_style(visible):
+    style = {
+        "flex": "0 0 auto",
+        "border": f"1px solid {_PURPLE}",
+        "borderRadius": "4px",
+        "padding": "8px 12px",
+        "cursor": "pointer",
+        "fontSize": "13px",
+        "fontWeight": "600",
+        "whiteSpace": "nowrap",
+        "background": "white",
+        "color": _PURPLE,
+    }
+    if not visible:
+        style["display"] = "none"
+    return style
+
+
+def _control_styles(active):
+    panels = [_panel_style(key == active) for key, _label in _CONTROL_TABS]
+    buttons = [_tab_style(key == active) for key, _label in _CONTROL_TABS]
+    return panels + buttons
+
+
+def _control_outputs():
+    return (
+        [Output(f"panel-{key}", "style") for key, _label in _CONTROL_TABS]
+        + [Output({"type": "control-tab", "index": key}, "style") for key, _label in _CONTROL_TABS]
+    )
+
+
+_STYLE_BY_TAB = {key: _control_styles(key) for key, _label in _CONTROL_TABS}
+_SWITCH_CONTROL = """
+function(_clicks) {
+    var styles = %s;
+    var active = %s;
+    var trig = dash_clientside.callback_context.triggered_id;
+    var index = null;
+    if (trig && typeof trig === "object") {
+        index = trig.index;
+    } else if (typeof trig === "string") {
+        try {
+            index = JSON.parse(trig).index;
+        } catch (e) {
+            index = null;
+        }
+    }
+    if (index && Object.prototype.hasOwnProperty.call(styles, index)) {
+        active = index;
+    }
+    return styles[active];
+}
+""" % (json.dumps(_STYLE_BY_TAB), json.dumps(_DEFAULT_CONTROL))
 
 
 app.layout = html.Div([
