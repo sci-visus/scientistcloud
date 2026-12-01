@@ -261,9 +261,9 @@ def _get_volume(timestep, quality):
     return CACHE.volumes[key], CACHE.vectors.get(key)
 
 
-def _empty_figure(title):
+def _empty_figure(title, height=360):
     fig = go.Figure()
-    fig.update_layout(title=title, margin=dict(l=40, r=20, t=40, b=30), height=360)
+    fig.update_layout(title=title, margin=dict(l=40, r=20, t=40, b=30), height=height)
     return fig
 
 
@@ -306,9 +306,8 @@ def _histogram_figure(values, vmin, vmax):
     fig = go.Figure(data=go.Bar(x=centers, y=counts.tolist(), marker_color="#6c63b5"))
     fig.add_vrect(x0=vmin, x1=vmax, fillcolor="rgba(255, 196, 64, 0.25)", line_width=0)
     fig.update_layout(
-        title="Scalar range — drag across the bars to set the slice window",
-        margin=dict(l=40, r=20, t=32, b=24),
-        height=220,
+        margin=dict(l=36, r=8, t=8, b=28),
+        height=156,
         bargap=0,
         xaxis_title="value",
         yaxis_title="count",
@@ -506,18 +505,19 @@ def _tab_style(active):
     }
 
 
-def _panel_style(active):
+def _panel_style(active, row=False):
     # display:none, not visibility:hidden. Slider tooltips force themselves
     # visible and would otherwise float over the control that is showing.
     return {
         "boxSizing": "border-box",
         "display": "flex" if active else "none",
-        "flexDirection": "column",
+        "flexDirection": "row" if row else "column",
+        "alignItems": "center",
         "justifyContent": "center",
-        "gap": "4px",
+        "gap": "12px" if row else "4px",
         "width": "100%",
-        "minHeight": "112px",
-        "padding": "10px 14px 14px",
+        "minHeight": "168px" if row else "112px",
+        "padding": "8px 12px",
     }
 
 
@@ -540,7 +540,7 @@ def _save_style(visible):
 
 
 def _control_styles(active):
-    panels = [_panel_style(key == active) for key, _label in _CONTROL_TABS]
+    panels = [_panel_style(key == active, row=(key == "window")) for key, _label in _CONTROL_TABS]
     buttons = [_tab_style(key == active) for key, _label in _CONTROL_TABS]
     return panels + buttons
 
@@ -571,7 +571,15 @@ function(_clicks) {
     if (index && Object.prototype.hasOwnProperty.call(styles, index)) {
         active = index;
     }
-    setTimeout(function () { window.dispatchEvent(new Event("resize")); }, 30);
+    setTimeout(function () {
+        window.dispatchEvent(new Event("resize"));
+        if (window.Plotly) {
+            var plots = document.querySelectorAll("#panel-window .js-plotly-plot");
+            for (var i = 0; i < plots.length; i++) {
+                window.Plotly.Plots.resize(plots[i]);
+            }
+        }
+    }, 40);
     return styles[active];
 }
 """ % (json.dumps(_STYLE_BY_TAB), json.dumps(_DEFAULT_CONTROL))
@@ -692,21 +700,27 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
                 html.Div([
                     html.Label("Value range", style=_LABEL),
                     html.Div(
-                        "Drag the handles, or brush a span on the scalar-range plot.",
-                        style={**_HINT, "marginTop": "0"},
+                        "Drag the handles, or brush a span on the plot.",
+                        style=_HINT,
                     ),
-                ], style={"display": "flex", "justifyContent": "space-between", "gap": "12px", "alignItems": "baseline"}),
-                dcc.RangeSlider(
-                    id="window",
-                    min=0,
-                    max=1,
-                    value=[0, 1],
-                    step=0.01,
-                    marks=None,
-                    allowCross=False,
-                    tooltip={"placement": "bottom", "always_visible": True},
+                    dcc.RangeSlider(
+                        id="window",
+                        min=0,
+                        max=1,
+                        value=[0, 1],
+                        step=0.01,
+                        marks=None,
+                        allowCross=False,
+                        tooltip={"placement": "bottom", "always_visible": True},
+                    ),
+                ], style={"flex": "1 1 200px", "minWidth": "180px"}),
+                dcc.Graph(
+                    id="hist-graph",
+                    figure=_empty_figure("Scalar range", height=156),
+                    config={"displaylogo": False, "scrollZoom": False},
+                    style={"flex": "1.2 1 280px", "minWidth": "240px", "height": "156px"},
                 ),
-            ], id="panel-window", style=_panel_style(False)),
+            ], id="panel-window", style=_panel_style(False, row=True)),
             html.Div([
                 html.Label("Depth axis", style=_LABEL),
                 dcc.Dropdown(
@@ -776,11 +790,6 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
             ),
         ]),
         html.Div([
-            dcc.Graph(
-                id="hist-graph",
-                figure=_empty_figure("Scalar range"),
-                config={"displaylogo": False, "scrollZoom": False},
-            ),
             html.Div(id="volume-pane"),
         ]),
     ]),
@@ -1040,7 +1049,7 @@ def render_views(
         return (
             _empty_figure("Slice"),
             _empty_figure("Depth transect"),
-            _empty_figure("Scalar range"),
+            _empty_figure("Scalar range", height=156),
             html.Div("Load a dataset to render the volume."),
         )
     direction = int(direction) if int(direction or 0) in (0, 1, 2) else 2
@@ -1156,7 +1165,7 @@ def render_views(
         return (
             _empty_figure("Slice"),
             _empty_figure("Depth transect"),
-            _empty_figure("Scalar range"),
+            _empty_figure("Scalar range", height=156),
             html.Div(str(ex), style={"color": "#a33", "padding": "12px"}),
         )
 
