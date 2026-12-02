@@ -657,6 +657,7 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="slice-box"),
     dcc.Store(id="depth-box"),
     dcc.Store(id="has-velocity", data=False),
+    dcc.Store(id="slice-hover-side"),
     html.Div(id="banner"),
     html.Div(id="status", style={"margin": "8px 16px", "color": "#444"}),
     html.Div(
@@ -864,6 +865,67 @@ app.clientside_callback(
     _control_outputs(),
     Input({"type": "control-tab", "index": ALL}, "n_clicks"),
     Input("has-velocity", "data"),
+)
+
+
+# The slice hover sits to the right of the cursor, on top of a line drawn left to right.
+app.clientside_callback(
+    """
+    function(_path) {
+        if (window._veSliceHoverLeft) return window.dash_clientside.no_update;
+        window._veSliceHoverLeft = true;
+        function place(tries) {
+            var root = document.getElementById("slice-graph");
+            if (!root) return;
+            var gd = root.querySelector(".js-plotly-plot");
+            if (!gd || !gd._hoverdata || !gd._hoverdata.length) return;
+            var pt = gd._hoverdata[0];
+            var xpx = null;
+            try {
+                var axis = pt.xaxis;
+                if (axis && typeof axis.c2p === "function") {
+                    xpx = axis.c2p(pt.x) + (axis._offset || 0);
+                }
+            } catch (err) {
+                xpx = null;
+            }
+            if (xpx === null || !isFinite(xpx)) return;
+            var labels = gd.querySelectorAll(".hoverlayer .hovertext");
+            if (!labels.length) {
+                if ((tries || 0) < 4) requestAnimationFrame(function() { place((tries || 0) + 1); });
+                return;
+            }
+            for (var i = 0; i < labels.length; i++) {
+                var node = labels[i];
+                var box;
+                try { box = node.getBBox(); } catch (err) { continue; }
+                if (!box.width) {
+                    if ((tries || 0) < 4) requestAnimationFrame(function() { place((tries || 0) + 1); });
+                    continue;
+                }
+                var tr = node.getAttribute("transform") || "";
+                var match = /translate\\(\\s*(-?[\\d.eE+-]+)[ ,](-?[\\d.eE+-]+)\\s*\\)/.exec(tr);
+                var y = match ? parseFloat(match[2]) : 0;
+                node.setAttribute("transform", "translate(" + (xpx - box.width - 14) + "," + y + ")");
+            }
+        }
+        function attach(gd) {
+            if (!gd || gd._veHoverLeft || typeof gd.on !== "function") return;
+            gd._veHoverLeft = true;
+            gd.on("plotly_hover", function() { place(0); });
+        }
+        function scan() {
+            var root = document.getElementById("slice-graph");
+            if (!root) return;
+            attach(root.querySelector(".js-plotly-plot"));
+        }
+        scan();
+        new MutationObserver(scan).observe(document.body, {childList: true, subtree: true});
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("slice-hover-side", "data"),
+    Input("url", "pathname"),
 )
 
 
