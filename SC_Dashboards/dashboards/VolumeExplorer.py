@@ -285,9 +285,8 @@ def _heatmap(image, title, colorscale, vmin, vmax, height=460, x_title="column",
         dragmode="zoom",
     )
     if zoom:
-        # Same data unit on X and Y. A long zoom box stays long; it is not
-        # stretched to fill the plot. uirevision keeps that view when a line
-        # point is added. It changes only for Reset zoom.
+        # One data step is one pixel on both axes. The browser then sets the
+        # figure height so that square box uses the full column width.
         token = str(zoom)
         fig.update_layout(uirevision=token)
         fig.update_xaxes(uirevision=token, constrain="domain")
@@ -339,14 +338,14 @@ def _volume_view(
         )
     windowed, _nodata = apply_opacity_window(volume, vmin, vmax)
     # A new id makes vtk.js rebuild the view. Without it the pane stays on the
-    # first frame when the value range, palette, or volume changes.
+    # first frame when the value range or the volume changes. Palette is not
+    # part of the id: colorMapPreset updates in place and the camera stays.
     # The volume controller's startup path forces erdc_rainbow_bright, so it is
     # not mounted. colorMapPreset then stays on the same palette as the slice.
-    preset_token = "".join(ch if ch.isalnum() else "-" for ch in str(preset or "Viridis"))
     token = (
         f"{volume.shape[0]}_{volume.shape[1]}_{volume.shape[2]}_"
         f"{int(round(float(vmin) * 1000))}_{int(round(float(vmax) * 1000))}_"
-        f"{token_extra}_{preset_token}"
+        f"{token_extra}"
     )
     # scalarOpacityUnitDistance is (component, distance). A bare float is ignored,
     # and the default distance of 1 paints the grid as a solid black box.
@@ -659,6 +658,8 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="depth-box"),
     dcc.Store(id="has-velocity", data=False),
     dcc.Store(id="slice-hover-side"),
+    dcc.Store(id="palette-paint"),
+    dcc.Store(id="square-fit"),
     html.Div(id="banner"),
     html.Div(id="status", style={"margin": "8px 16px", "color": "#444"}),
     html.Div(
@@ -948,6 +949,92 @@ app.clientside_callback(
 )
 
 
+# Palette only recolors. Replacing the slice figure lets Plotly recompute the
+# square-pixel axes, so the image slides under the line that was already drawn.
+app.clientside_callback(
+    """
+    function(palette) {
+        var scale = palette || "Viridis";
+        function paint(id) {
+            var root = document.getElementById(id);
+            if (!root || !window.Plotly) return;
+            var gd = root.querySelector(".js-plotly-plot");
+            if (!gd || !gd.data) return;
+            for (var i = 0; i < gd.data.length; i++) {
+                if (gd.data[i] && gd.data[i].type === "heatmap") {
+                    window.Plotly.restyle(gd, {colorscale: scale}, [i]);
+                }
+            }
+        }
+        paint("slice-graph");
+        paint("transect-graph");
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("palette-paint", "data"),
+    Input("palette", "value"),
+    prevent_initial_call=True,
+)
+
+
+# Square pixels on the slice and the depth plot, both as wide as the column.
+# The figure grows or shrinks in height so the axis box is not letterboxed.
+app.clientside_callback(
+    """
+    function(_path) {
+        if (window._veSquarePixels) return window.dash_clientside.no_update;
+        window._veSquarePixels = true;
+        function fit(id) {
+            var root = document.getElementById(id);
+            if (!root || !window.Plotly) return;
+            var gd = root.querySelector(".js-plotly-plot");
+            if (!gd || !gd._fullLayout || gd._veFitting) return;
+            if (!gd.data || !gd.data.length || gd.data[0].type !== "heatmap") return;
+            var full = gd._fullLayout;
+            var x = full.xaxis;
+            var y = full.yaxis;
+            if (!x || !y || !x.range || !y.range) return;
+            var xSpan = Math.abs(x.range[1] - x.range[0]);
+            var ySpan = Math.abs(y.range[1] - y.range[0]);
+            if (!(xSpan > 0) || !(ySpan > 0)) return;
+            var margin = full.margin || {};
+            var cbar = gd.querySelector(".colorbar");
+            var cbarW = cbar ? cbar.getBoundingClientRect().width + 12 : 96;
+            var avail = gd.offsetWidth - (margin.l || 0) - (margin.r || 0) - cbarW;
+            if (avail < 80) return;
+            var height = Math.round(avail * (ySpan / xSpan) + (margin.t || 0) + (margin.b || 0));
+            height = Math.max(200, Math.min(900, height));
+            if (Math.abs(height - (full.height || 0)) < 12) return;
+            gd._veFitting = true;
+            window.Plotly.relayout(gd, {height: height}).then(function() {
+                gd._veFitting = false;
+            }, function() {
+                gd._veFitting = false;
+            });
+        }
+        function attach(id) {
+            var root = document.getElementById(id);
+            if (!root) return;
+            var gd = root.querySelector(".js-plotly-plot");
+            if (!gd || gd._veSquare) return;
+            gd._veSquare = true;
+            if (typeof gd.on === "function") gd.on("plotly_afterplot", function() { fit(id); });
+            fit(id);
+        }
+        function scan() {
+            attach("slice-graph");
+            attach("transect-graph");
+        }
+        scan();
+        new MutationObserver(scan).observe(document.body, {childList: true, subtree: true});
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("square-fit", "data"),
+    Input("url", "pathname"),
+)
+
+
 @server.route("/health")
 @server.route("/VolumeExplorer/health")
 def health():
@@ -1177,7 +1264,7 @@ def collect_transect(click, _clear_clicks, current):
     Input("offset", "value"),
     Input("time", "value"),
     Input("quality", "value"),
-    Input("palette", "value"),
+    State("palette", "value"),
     State("window", "value"),
     State("transect-points", "data"),
     Input("streamlines", "value"),
@@ -1690,7 +1777,15 @@ def _transect_from_points(
         yaxis_title=f"{AXIS_NAMES[depth_axis]} offset",
         uirevision="depth-view",
     )
-    fig.update_yaxes(range=y_range, autorange=False, uirevision="depth-view")
+    fig.update_xaxes(uirevision="depth-view", constrain="domain")
+    fig.update_yaxes(
+        range=y_range,
+        autorange=False,
+        uirevision="depth-view",
+        scaleanchor="x",
+        scaleratio=1,
+        constrain="domain",
+    )
     if depth_axis == int(direction):
         fig.add_hline(y=float(slice_layer), line_width=1, line_dash="dot", line_color="white")
     return fig
@@ -1810,10 +1905,10 @@ def track_depth_view(relayout):
     Input("slice-box", "data"),
     Input("depth-box", "data"),
     Input("volume-quality", "value"),
+    Input("palette", "value"),
     State("meta", "data"),
     State("direction", "value"),
     State("time", "value"),
-    State("palette", "value"),
     State("window", "value"),
     State("streamlines", "value"),
     State("depth-axis", "value"),
@@ -1821,7 +1916,7 @@ def track_depth_view(relayout):
     prevent_initial_call=True,
 )
 def refresh_focused_volume(
-    slice_box, depth_box, volume_quality, meta, direction, timestep, palette, window, streamlines, depth_axis,
+    slice_box, depth_box, volume_quality, palette, meta, direction, timestep, window, streamlines, depth_axis,
     zero_top,
 ):
     if not meta or CACHE.db is None:
