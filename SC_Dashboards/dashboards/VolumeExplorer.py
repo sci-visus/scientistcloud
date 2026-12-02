@@ -371,9 +371,8 @@ def _volume_view(
     windowed, _nodata = apply_opacity_window(volume, vmin, vmax)
     # A new id makes vtk.js rebuild the view. Without it the pane stays on the
     # first frame when the value range or the volume changes. Palette is not
-    # part of the id: colorMapPreset updates in place and the camera stays.
-    # The volume controller's startup path forces erdc_rainbow_bright, so it is
-    # not mounted. colorMapPreset then stays on the same palette as the slice.
+    # part of the id: the camera stays, and the transfer-function editor keeps
+    # the slice palette and the value window.
     token = (
         f"{volume.shape[0]}_{volume.shape[1]}_{volume.shape[2]}_"
         f"{int(round(float(vmin) * 1000))}_{int(round(float(vmax) * 1000))}_"
@@ -381,10 +380,15 @@ def _volume_view(
     )
     # scalarOpacityUnitDistance is (component, distance). A bare float is ignored,
     # and the default distance of 1 paints the grid as a solid black box.
+    # VolumeController is the opacity curve. Its startup path paints
+    # erdc_rainbow_bright across the whole scalar range, including the hidden
+    # values below the window. A browser hook puts the slice palette back and
+    # maps it across vmin..vmax.
     unit = max(float(np.mean(volume.shape[:3])) / 40.0, 1.0)
     children = [
         dash_vtk.VolumeRepresentation(
             [
+                dash_vtk.VolumeController(rescaleColorMap=False, size=[320, 110]),
                 dash_vtk.Volume(id=f"volume-data-{token}", state=volume_mesh_state(windowed, depth_axis)),
             ],
             id=f"volume-rep-{token}",
@@ -696,6 +700,7 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="slice-hover-side"),
     dcc.Store(id="palette-paint"),
     dcc.Store(id="square-fit"),
+    dcc.Store(id="volume-tf"),
     dcc.Store(id="time-playing", data=False),
     dcc.Store(id="time-step-request"),
     html.Div(id="banner"),
@@ -1054,6 +1059,93 @@ app.clientside_callback(
     Output("palette-paint", "data"),
     Input("palette", "value"),
     prevent_initial_call=True,
+)
+
+
+# The volume's opacity editor resets the color map to rainbow on the full data
+# range. Put the slice palette back, mapped across the value window.
+app.clientside_callback(
+    """
+    function(palette, windowValue) {
+        var presets = %s;
+        window._veTfPreset = presets[palette] || presets.Viridis || "Viridis (matplotlib)";
+        var pair = windowValue || [0, 1];
+        window._veTfRange = [Number(pair[0]), Number(pair[1])];
+        function widgetFrom(node) {
+            var names = Object.keys(node);
+            var key = null;
+            for (var i = 0; i < names.length; i++) {
+                if (names[i].indexOf("__reactFiber") === 0 || names[i].indexOf("__reactInternalInstance") === 0) {
+                    key = names[i];
+                    break;
+                }
+            }
+            var fiber = key && node[key];
+            var guard = 0;
+            while (fiber && guard < 40) {
+                var state = fiber.stateNode;
+                if (state && typeof state === "object") {
+                    var fields = ["controllerWidget", "volumeController", "controller"];
+                    for (var f = 0; f < fields.length; f++) {
+                        var widget = state[fields[f]];
+                        if (widget && typeof widget.getActor === "function") return widget;
+                    }
+                }
+                fiber = fiber.return;
+                guard += 1;
+            }
+            return null;
+        }
+        function fixRange(sel) {
+            var widget = widgetFrom(sel);
+            if (!widget) return;
+            var actor = widget.getActor();
+            if (!actor || !actor.getProperty) return;
+            var lut = actor.getProperty().getRGBTransferFunction(0);
+            if (!lut || !lut.setMappingRange) return;
+            var range = window._veTfRange;
+            lut.setMappingRange(range[0], range[1]);
+            if (lut.updateRange) lut.updateRange();
+            var rw = widget.getRenderWindow && widget.getRenderWindow();
+            if (rw && rw.render) rw.render();
+        }
+        function apply() {
+            var root = document.getElementById("volume-pane");
+            if (!root) return;
+            var sel = root.querySelector(".js-color-preset");
+            if (!sel) return;
+            var stamp = window._veTfPreset + ":" + window._veTfRange.join(",");
+            if (!sel._veTfHook) {
+                sel._veTfHook = true;
+                sel.addEventListener("change", function() { fixRange(sel); });
+            }
+            if (sel._veTfStamp === stamp) return;
+            sel._veTfStamp = stamp;
+            var options = sel.options || [];
+            var found = false;
+            for (var i = 0; i < options.length; i++) {
+                if (options[i].value === window._veTfPreset || options[i].text === window._veTfPreset) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found && sel.value !== window._veTfPreset) {
+                sel.value = window._veTfPreset;
+                sel.dispatchEvent(new Event("change"));
+            }
+            fixRange(sel);
+        }
+        apply();
+        if (!window._veTfWatch) {
+            window._veTfWatch = true;
+            new MutationObserver(apply).observe(document.body, {childList: true, subtree: true});
+        }
+        return window.dash_clientside.no_update;
+    }
+    """ % json.dumps({name: spec["vtk"] for name, spec in PALETTES.items()}),
+    Output("volume-tf", "data"),
+    Input("palette", "value"),
+    Input("window", "value"),
 )
 
 
