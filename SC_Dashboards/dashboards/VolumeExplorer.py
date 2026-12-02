@@ -168,6 +168,14 @@ def _timesteps(db):
     return cleaned or [0]
 
 
+def _time_marks(first, last):
+    """End labels for the time slider. The current value is shown beside Frame delay."""
+    first, last = int(first), int(last)
+    if first == last:
+        return {first: str(first)}
+    return {first: str(first), last: str(last)}
+
+
 def _next_timestep(current, speed, steps):
     """Move `speed` entries forward in the IDX timestep list, wrapping at the end."""
     usable = []
@@ -421,8 +429,8 @@ def _volume_view(
         html.Div(view, style={"height": "460px", "width": "100%"}),
         html.Div(
             caption or (
-                f"One timestep from the Time slider. The vertical axis is {AXIS_NAMES[int(depth_axis) if int(depth_axis) in (0, 1, 2) else 2]} "
-                "depth, the same axis Offset moves through, not a stack of times. Color uses the palette and the value range."
+                f"The vertical axis is {AXIS_NAMES[int(depth_axis) if int(depth_axis) in (0, 1, 2) else 2]} "
+                "depth, the same axis Offset moves through. Color uses the palette and the value range."
             ),
             style={"color": "#666", "fontSize": "13px", "marginTop": "6px"},
         ),
@@ -475,13 +483,15 @@ def _focused_volume_pane(
         detail += f", thinned {int(stride)}×"
     top = "0 at the top" if zero_at_top else "0 at the bottom"
     caption = (
-        f"One timestep. Vertical axis is {depth_name} depth "
+        f"Time {int(timestep)}. Vertical axis is {depth_name} depth "
         f"{box[0][depth_axis]}–{max(box[1][depth_axis] - 1, box[0][depth_axis])}, "
         f"{top}, the same way the depth plot is drawn. The other two axes are the top-left view. "
         f"Volume {detail}. Color uses the same palette as the slice, across the value range."
     )
+    # Timestep is part of the vtk id. Same shape at a new time would otherwise
+    # leave the previous frame on screen.
     token = (
-        f"{used}_{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}_"
+        f"t{int(timestep)}_{used}_{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}_"
         f"{'top' if zero_at_top else 'bottom'}"
     )
     seeds = []
@@ -679,7 +689,9 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="line-draw", data=0),
     dcc.Store(id="slice-revision", data=0),
     dcc.Store(id="slice-box"),
+    dcc.Store(id="slice-view-event"),
     dcc.Store(id="depth-box"),
+    dcc.Store(id="depth-view-event"),
     dcc.Store(id="has-velocity", data=False),
     dcc.Store(id="slice-hover-side"),
     dcc.Store(id="palette-paint"),
@@ -787,6 +799,12 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
                                 style={"width": "110px"},
                             ),
                         ], title="Seconds to wait after each frame is drawn."),
+                        html.Div([
+                            html.Label("Time", style=_LABEL),
+                            html.Div(id="time-readout", children="0", style={
+                                "fontSize": "16px", "fontWeight": "600", "lineHeight": "36px", "minWidth": "64px",
+                            }),
+                        ]),
                     ],
                 ),
                 html.Label("Time", style={**_LABEL, "marginTop": "8px"}),
@@ -796,8 +814,9 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
                     max=0,
                     step=1,
                     value=0,
-                    marks=None,
-                    tooltip={"placement": "bottom", "always_visible": True},
+                    marks={0: "0"},
+                    tooltip={"placement": "bottom", "always_visible": False},
+                    updatemode="mouseup",
                 ),
             ], id="panel-time", style=_panel_style(False)),
             html.Div([
@@ -1073,13 +1092,32 @@ app.clientside_callback(
                 gd._veFitting = false;
             });
         }
+        function publishView(id, gd, ev) {
+            if (!ev || !window.dash_clientside || !window.dash_clientside.set_props) return;
+            var target = id === "slice-graph" ? "slice-view-event" : "depth-view-event";
+            if (ev["xaxis.autorange"] || ev["yaxis.autorange"]) {
+                window.dash_clientside.set_props(target, {data: {x: "full", y: "full", t: Date.now()}});
+                return;
+            }
+            var mentionsX = ev["xaxis.range"] || ev["xaxis.range[0]"] != null;
+            var mentionsY = ev["yaxis.range"] || ev["yaxis.range[0]"] != null;
+            if (!mentionsX && !mentionsY) return;
+            var layout = gd._fullLayout || {};
+            var x = layout.xaxis && layout.xaxis.range;
+            var y = layout.yaxis && layout.yaxis.range;
+            if (!x || x.length < 2 || !y || y.length < 2) return;
+            window.dash_clientside.set_props(target, {data: {x: [x[0], x[1]], y: [y[0], y[1]], t: Date.now()}});
+        }
         function attach(id) {
             var root = document.getElementById(id);
             if (!root) return;
             var gd = root.querySelector(".js-plotly-plot");
             if (!gd || gd._veSquare) return;
             gd._veSquare = true;
-            if (typeof gd.on === "function") gd.on("plotly_afterplot", function() { fit(id); });
+            if (typeof gd.on === "function") {
+                gd.on("plotly_afterplot", function() { fit(id); });
+                gd.on("plotly_relayout", function(ev) { publishView(id, gd, ev); });
+            }
             fit(id);
         }
         function scan() {
@@ -1168,6 +1206,7 @@ def check_auth():
     Output("time", "min"),
     Output("time", "max"),
     Output("time", "value"),
+    Output("time", "marks"),
     Output("time", "disabled"),
     Output("palette", "value"),
     Output("window", "min"),
@@ -1189,7 +1228,7 @@ def load_dataset(search):
         return (
             None, banner, str(ex),
             2,
-            0, 0, 0, True,
+            0, 0, 0, {0: "0"}, True,
             "Viridis",
             0, 1, 0.01, [0, 1],
             _save_style(False),
@@ -1248,6 +1287,7 @@ def load_dataset(search):
         timesteps[0],
         timesteps[-1],
         timestep,
+        _time_marks(timesteps[0], timesteps[-1]),
         len(timesteps) < 2,
         family,
         slider_min,
@@ -1258,6 +1298,34 @@ def load_dataset(search):
         velocity_note,
         has_velocity,
     )
+
+
+app.clientside_callback(
+    """
+    function(value) {
+        var text = (value == null || value === "") ? "0" : String(value);
+        if (!window._veTimeReadout) {
+            window._veTimeReadout = true;
+            function bind() {
+                var slider = document.getElementById("time");
+                if (!slider || slider._veTimeReadout) return;
+                slider._veTimeReadout = true;
+                new MutationObserver(function() {
+                    var handle = slider.querySelector(".rc-slider-handle");
+                    var shown = handle && handle.getAttribute("aria-valuenow");
+                    var node = document.getElementById("time-readout");
+                    if (node && shown != null) node.textContent = shown;
+                }).observe(slider, {attributes: true, subtree: true, attributeFilter: ["aria-valuenow"]});
+            }
+            bind();
+            new MutationObserver(bind).observe(document.body, {childList: true, subtree: true});
+        }
+        return text;
+    }
+    """,
+    Output("time-readout", "children"),
+    Input("time", "value"),
+)
 
 
 @app.callback(
@@ -1516,7 +1584,7 @@ def render_views(
         }
         slice_fig = _heatmap(
             shown,
-            f"{PLANE_NAMES[direction]} plane · {AXIS_NAMES[direction]} = {layer}",
+            f"{PLANE_NAMES[direction]} plane · {AXIS_NAMES[direction]} = {layer} · time {timestep}",
             colorscale,
             vmin,
             vmax,
@@ -1923,7 +1991,7 @@ def _transect_from_points(
     ))
     y_range = [float(offsets[-1]), float(offsets[0])] if zero_at_top else [float(offsets[0]), float(offsets[-1])]
     fig.update_layout(
-        title=f"Depth under the line · {AXIS_NAMES[depth_axis]}",
+        title=f"Depth under the line · {AXIS_NAMES[depth_axis]} · time {int(timestep or 0)}",
         margin=dict(l=40, r=20, t=28, b=24),
         height=260,
         xaxis_title="along the line (start → end)",
@@ -1976,26 +2044,6 @@ def refresh_slice_zoom(n_clicks, revision):
     return int(revision or 0) + 1
 
 
-def _axis_range(relayout, axis):
-    if not isinstance(relayout, dict):
-        return None
-    if relayout.get(f"{axis}.autorange") is True:
-        return "full"
-    pair = relayout.get(f"{axis}.range")
-    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-        try:
-            return [float(pair[0]), float(pair[1])]
-        except (TypeError, ValueError):
-            return None
-    left, right = relayout.get(f"{axis}.range[0]"), relayout.get(f"{axis}.range[1]")
-    if left is None or right is None:
-        return None
-    try:
-        return [float(left), float(right)]
-    except (TypeError, ValueError):
-        return None
-
-
 def _fraction_pair(pair, length):
     if pair is None:
         return None
@@ -2007,19 +2055,34 @@ def _fraction_pair(pair, length):
     return [lo, hi]
 
 
+def _event_range(event, axis):
+    """Range from the browser view event. Height-only resizes never arrive here."""
+    if not isinstance(event, dict):
+        return None
+    value = event.get(axis)
+    if value == "full":
+        return "full"
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        try:
+            return [float(value[0]), float(value[1])]
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 @app.callback(
     Output("slice-box", "data"),
-    Input("slice-graph", "relayoutData"),
+    Input("slice-view-event", "data"),
     Input("reset-zoom", "n_clicks"),
     State("slice-box", "data"),
     prevent_initial_call=True,
 )
-def track_slice_view(relayout, _reset, current):
+def track_slice_view(event, _reset, current):
     """Fractions of the top-left view. The volume uses this footprint."""
     if ctx.triggered_id == "reset-zoom":
         return None
-    x_range = _axis_range(relayout, "xaxis")
-    y_range = _axis_range(relayout, "yaxis")
+    x_range = _event_range(event, "x")
+    y_range = _event_range(event, "y")
     if x_range == "full" or y_range == "full":
         return None
     if x_range is None and y_range is None:
@@ -2035,17 +2098,18 @@ def track_slice_view(relayout, _reset, current):
         box["y"] = _fraction_pair(y_range, rows)
     if "x" not in box or "y" not in box:
         return no_update
+    print(f"[VolumeExplorer] slice view {box}")
     return box
 
 
 @app.callback(
     Output("depth-box", "data"),
-    Input("transect-graph", "relayoutData"),
+    Input("depth-view-event", "data"),
     prevent_initial_call=True,
 )
-def track_depth_view(relayout):
+def track_depth_view(event):
     """Offset range visible on the depth plot. The volume stops at those layers."""
-    y_range = _axis_range(relayout, "yaxis")
+    y_range = _event_range(event, "y")
     if y_range == "full":
         return None
     if y_range is None:
