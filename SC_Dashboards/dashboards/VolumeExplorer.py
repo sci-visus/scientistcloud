@@ -339,20 +339,21 @@ def _volume_view(
         )
     windowed, _nodata = apply_opacity_window(volume, vmin, vmax)
     # A new id makes vtk.js rebuild the view. Without it the pane stays on the
-    # first frame when the value range or the volume changes.
+    # first frame when the value range, palette, or volume changes.
+    # The volume controller's startup path forces erdc_rainbow_bright, so it is
+    # not mounted. colorMapPreset then stays on the same palette as the slice.
+    preset_token = "".join(ch if ch.isalnum() else "-" for ch in str(preset or "Viridis"))
     token = (
         f"{volume.shape[0]}_{volume.shape[1]}_{volume.shape[2]}_"
-        f"{int(round(float(vmin) * 1000))}_{int(round(float(vmax) * 1000))}_{token_extra}"
+        f"{int(round(float(vmin) * 1000))}_{int(round(float(vmax) * 1000))}_"
+        f"{token_extra}_{preset_token}"
     )
     # scalarOpacityUnitDistance is (component, distance). A bare float is ignored,
     # and the default distance of 1 paints the grid as a solid black box.
-    # VolumeController installs an opacity curve on the actual scalars.
-    # rescaleColorMap stays off so the color scale remains the value range.
     unit = max(float(np.mean(volume.shape[:3])) / 40.0, 1.0)
     children = [
         dash_vtk.VolumeRepresentation(
             [
-                dash_vtk.VolumeController(rescaleColorMap=False, size=[240, 72]),
                 dash_vtk.Volume(id=f"volume-data-{token}", state=volume_mesh_state(windowed, depth_axis)),
             ],
             id=f"volume-rep-{token}",
@@ -398,7 +399,7 @@ def _volume_view(
         html.Div(
             caption or (
                 f"One timestep from the Time slider. The vertical axis is {AXIS_NAMES[int(depth_axis) if int(depth_axis) in (0, 1, 2) else 2]} "
-                "depth, the same axis Offset moves through, not a stack of times. Color uses the value range."
+                "depth, the same axis Offset moves through, not a stack of times. Color uses the palette and the value range."
             ),
             style={"color": "#666", "fontSize": "13px", "marginTop": "6px"},
         ),
@@ -454,7 +455,7 @@ def _focused_volume_pane(
         f"One timestep. Vertical axis is {depth_name} depth "
         f"{box[0][depth_axis]}–{max(box[1][depth_axis] - 1, box[0][depth_axis])}, "
         f"{top}, the same way the depth plot is drawn. The other two axes are the top-left view. "
-        f"Volume {detail}. Color uses the value range."
+        f"Volume {detail}. Color uses the same palette as the slice, across the value range."
     )
     token = (
         f"{used}_{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}_"
@@ -868,17 +869,19 @@ app.clientside_callback(
 )
 
 
-# The slice hover sits to the right of the cursor, on top of a line drawn left to right.
+# Plotly flips the slice readout between the left and right of the cursor.
+# Correct the label in the same turn Plotly writes it, so it never paints on the right.
 app.clientside_callback(
     """
     function(_path) {
         if (window._veSliceHoverLeft) return window.dash_clientside.no_update;
         window._veSliceHoverLeft = true;
-        function place(tries) {
-            var root = document.getElementById("slice-graph");
-            if (!root) return;
-            var gd = root.querySelector(".js-plotly-plot");
-            if (!gd || !gd._hoverdata || !gd._hoverdata.length) return;
+        var translate = /translate\\(\\s*(-?[\\d.eE+-]+)[ ,](-?[\\d.eE+-]+)\\s*\\)/;
+        function place(node) {
+            if (!node || node._vePlacing) return;
+            var gd = node.closest ? node.closest(".js-plotly-plot") : null;
+            if (!gd || !gd.closest || !gd.closest("#slice-graph")) return;
+            if (!gd._hoverdata || !gd._hoverdata.length) return;
             var pt = gd._hoverdata[0];
             var xpx = null;
             try {
@@ -890,34 +893,50 @@ app.clientside_callback(
                 xpx = null;
             }
             if (xpx === null || !isFinite(xpx)) return;
-            var labels = gd.querySelectorAll(".hoverlayer .hovertext");
-            if (!labels.length) {
-                if ((tries || 0) < 4) requestAnimationFrame(function() { place((tries || 0) + 1); });
-                return;
-            }
-            for (var i = 0; i < labels.length; i++) {
-                var node = labels[i];
-                var box;
-                try { box = node.getBBox(); } catch (err) { continue; }
-                if (!box.width) {
-                    if ((tries || 0) < 4) requestAnimationFrame(function() { place((tries || 0) + 1); });
-                    continue;
-                }
-                var tr = node.getAttribute("transform") || "";
-                var match = /translate\\(\\s*(-?[\\d.eE+-]+)[ ,](-?[\\d.eE+-]+)\\s*\\)/.exec(tr);
-                var y = match ? parseFloat(match[2]) : 0;
-                node.setAttribute("transform", "translate(" + (xpx - box.width - 14) + "," + y + ")");
-            }
+            var box;
+            try { box = node.getBBox(); } catch (err) { return; }
+            if (!box.width) return;
+            var tr = node.getAttribute("transform") || "";
+            var match = translate.exec(tr);
+            var y = match ? parseFloat(match[2]) : 0;
+            var target = xpx - box.width - 14;
+            if (match && Math.abs(parseFloat(match[1]) - target) < 0.5) return;
+            node._vePlacing = true;
+            node.setAttribute("transform", "translate(" + target + "," + y + ")");
+            node._vePlacing = false;
         }
-        function attach(gd) {
-            if (!gd || gd._veHoverLeft || typeof gd.on !== "function") return;
-            gd._veHoverLeft = true;
-            gd.on("plotly_hover", function() { place(0); });
+        var watcher = new MutationObserver(function(records) {
+            for (var i = 0; i < records.length; i++) {
+                var record = records[i];
+                if (record.type === "attributes" && record.target && record.target.classList && record.target.classList.contains("hovertext")) {
+                    place(record.target);
+                } else if (record.addedNodes) {
+                    for (var n = 0; n < record.addedNodes.length; n++) {
+                        var added = record.addedNodes[n];
+                        if (!added || !added.querySelectorAll) continue;
+                        if (added.classList && added.classList.contains("hovertext")) place(added);
+                        var nested = added.querySelectorAll(".hovertext");
+                        for (var k = 0; k < nested.length; k++) place(nested[k]);
+                    }
+                }
+            }
+        });
+        function watch(gd) {
+            if (!gd) return;
+            var layer = gd.querySelector(".hoverlayer");
+            if (!layer || layer._veWatch) return;
+            layer._veWatch = true;
+            watcher.observe(layer, {
+                subtree: true,
+                childList: true,
+                attributes: true,
+                attributeFilter: ["transform"]
+            });
         }
         function scan() {
             var root = document.getElementById("slice-graph");
             if (!root) return;
-            attach(root.querySelector(".js-plotly-plot"));
+            watch(root.querySelector(".js-plotly-plot"));
         }
         scan();
         new MutationObserver(scan).observe(document.body, {childList: true, subtree: true});
