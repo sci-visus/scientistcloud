@@ -168,6 +168,30 @@ def _timesteps(db):
     return cleaned or [0]
 
 
+def _next_timestep(current, speed, steps):
+    """Move `speed` entries forward in the IDX timestep list, wrapping at the end."""
+    usable = []
+    for step in steps or []:
+        try:
+            usable.append(int(step))
+        except (TypeError, ValueError):
+            continue
+    if len(usable) < 2:
+        return None
+    speed = max(int(speed or 1), 1)
+    try:
+        current = int(current if current is not None else usable[0])
+    except (TypeError, ValueError):
+        current = usable[0]
+    index = 0
+    for i, step in enumerate(usable):
+        if step <= current:
+            index = i
+        else:
+            break
+    return usable[(index + speed) % len(usable)]
+
+
 def _local_idx_path(path):
     """An idx file, or the only idx inside a directory."""
     path = os.path.abspath(os.path.expanduser(path))
@@ -660,6 +684,8 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="slice-hover-side"),
     dcc.Store(id="palette-paint"),
     dcc.Store(id="square-fit"),
+    dcc.Store(id="time-playing", data=False),
+    dcc.Store(id="time-step-request"),
     html.Div(id="banner"),
     html.Div(id="status", style={"margin": "8px 16px", "color": "#444"}),
     html.Div(
@@ -729,13 +755,48 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
                 ),
             ], id="panel-offset", style=_panel_style(_DEFAULT_CONTROL == "offset")),
             html.Div([
-                html.Label("Time", style=_LABEL),
+                html.Div(
+                    style={"display": "flex", "flexWrap": "wrap", "gap": "12px", "alignItems": "flex-end", "width": "100%"},
+                    children=[
+                        html.Button("Play", id="time-play", n_clicks=0, disabled=True, style={"height": "36px"}),
+                        html.Div([
+                            html.Label("Speed", style=_LABEL),
+                            dcc.Dropdown(
+                                id="time-speed",
+                                options=[{"label": str(2 ** i), "value": 2 ** i} for i in range(8)],
+                                value=1,
+                                clearable=False,
+                                style={"width": "96px"},
+                            ),
+                        ]),
+                        html.Div([
+                            html.Label("Frame delay", style=_LABEL),
+                            dcc.Dropdown(
+                                id="time-delay",
+                                options=[
+                                    {"label": "0.0", "value": 0.0},
+                                    {"label": "0.01", "value": 0.01},
+                                    {"label": "0.1", "value": 0.1},
+                                    {"label": "0.2", "value": 0.2},
+                                    {"label": "0.5", "value": 0.5},
+                                    {"label": "1", "value": 1},
+                                    {"label": "2", "value": 2},
+                                ],
+                                value=0.01,
+                                clearable=False,
+                                style={"width": "110px"},
+                            ),
+                        ], title="Seconds to wait after each frame is drawn."),
+                    ],
+                ),
+                html.Label("Time", style={**_LABEL, "marginTop": "8px"}),
                 dcc.Slider(
                     id="time",
                     min=0,
                     max=0,
                     step=1,
                     value=0,
+                    marks=None,
                     tooltip={"placement": "bottom", "always_visible": True},
                 ),
             ], id="panel-time", style=_panel_style(False)),
@@ -1035,6 +1096,55 @@ app.clientside_callback(
 )
 
 
+# After a played frame is on screen, wait the frame delay, then ask for the next timestep.
+app.clientside_callback(
+    """
+    function(playing, delay) {
+        window._vePlaying = !!playing;
+        var ms = Math.round(Number(delay) * 1000);
+        window._veDelayMs = (isFinite(ms) && ms > 0) ? ms : 1;
+        function schedule() {
+            clearTimeout(window._vePlayTimer);
+            if (!window._vePlaying) return;
+            window._vePlayTimer = setTimeout(function() {
+                if (!window._vePlaying || !window.dash_clientside || !window.dash_clientside.set_props) return;
+                window.dash_clientside.set_props("time-step-request", {data: Date.now()});
+            }, window._veDelayMs);
+        }
+        window._veScheduleFrame = schedule;
+        if (!window._vePlayWatch) {
+            window._vePlayWatch = true;
+            function hook() {
+                var root = document.getElementById("slice-graph");
+                if (!root) return;
+                var gd = root.querySelector(".js-plotly-plot");
+                if (!gd || gd._vePlayWatch || typeof gd.on !== "function") return;
+                gd._vePlayWatch = true;
+                gd.on("plotly_afterplot", function() {
+                    if (window._vePlaying && window._veScheduleFrame) window._veScheduleFrame();
+                });
+            }
+            hook();
+            new MutationObserver(hook).observe(document.body, {childList: true, subtree: true});
+        }
+        if (!window._vePlaying) {
+            clearTimeout(window._vePlayTimer);
+            window._vePlayKick = false;
+            return window.dash_clientside.no_update;
+        }
+        if (!window._vePlayKick) {
+            window._vePlayKick = true;
+            schedule();
+        }
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("time-step-request", "data"),
+    Input("time-playing", "data"),
+    Input("time-delay", "value"),
+)
+
+
 @server.route("/health")
 @server.route("/VolumeExplorer/health")
 def health():
@@ -1128,6 +1238,7 @@ def load_dataset(search):
         "scalar_field": CACHE.scalar_field,
         "has_velocity": has_velocity,
         "can_save": can_save,
+        "timesteps": [int(step) for step in timesteps],
     }
     return (
         meta,
@@ -1147,6 +1258,48 @@ def load_dataset(search):
         velocity_note,
         has_velocity,
     )
+
+
+@app.callback(
+    Output("time-play", "disabled"),
+    Input("meta", "data"),
+)
+def enable_time_play(meta):
+    steps = (meta or {}).get("timesteps") or []
+    return len(steps) < 2
+
+
+@app.callback(
+    Output("time-playing", "data"),
+    Output("time-play", "children"),
+    Input("time-play", "n_clicks"),
+    State("time-playing", "data"),
+    State("time-play", "disabled"),
+    prevent_initial_call=True,
+)
+def toggle_time_play(_clicks, playing, play_disabled):
+    if play_disabled:
+        return False, "Play"
+    playing = not bool(playing)
+    return playing, ("Pause" if playing else "Play")
+
+
+@app.callback(
+    Output("time", "value", allow_duplicate=True),
+    Input("time-step-request", "data"),
+    State("time", "value"),
+    State("time-speed", "value"),
+    State("meta", "data"),
+    State("time-playing", "data"),
+    prevent_initial_call=True,
+)
+def step_time(_request, current, speed, meta, playing):
+    if not playing:
+        return no_update
+    nxt = _next_timestep(current, speed, (meta or {}).get("timesteps"))
+    if nxt is None or nxt == current:
+        return no_update
+    return nxt
 
 
 @app.callback(
