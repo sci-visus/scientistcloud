@@ -549,14 +549,49 @@ def _control_outputs():
     return (
         [Output(f"panel-{key}", "style") for key, _label in _CONTROL_TABS]
         + [Output({"type": "control-tab", "index": key}, "style") for key, _label in _CONTROL_TABS]
+        + [Output("control-row", "style")]
     )
 
 
 _STYLE_BY_TAB = {key: _control_styles(key) for key, _label in _CONTROL_TABS}
+_STREAM_BUTTON = len(_CONTROL_TABS) + [key for key, _label in _CONTROL_TABS].index("streamlines")
+_CONTROL_ROW_STYLE = {
+    "position": "relative",
+    "margin": "0 12px 10px",
+    "background": "#f6f4fb",
+    "border": "1px solid #d9d4ea",
+    "borderTop": "3px solid #4E477F",
+    "borderRadius": "6px",
+}
 _SWITCH_CONTROL = """
-function(_clicks) {
+function(_clicks, velocityOk) {
     var styles = %s;
-    var active = %s;
+    var fallback = %s;
+    var rowOpen = %s;
+    var rowClosed = %s;
+    var streamButton = %d;
+    function copyStyle(style) {
+        var copy = {};
+        for (var key in style) {
+            if (Object.prototype.hasOwnProperty.call(style, key)) {
+                copy[key] = style[key];
+            }
+        }
+        return copy;
+    }
+    if (!window._veControl) {
+        window._veControl = {active: fallback, open: true, clicks: null};
+    }
+    var state = window._veControl;
+    var clicks = _clicks || [];
+    var previous = state.clicks;
+    var clicked = false;
+    if (previous) {
+        for (var i = 0; i < clicks.length; i++) {
+            if ((clicks[i] || 0) !== (previous[i] || 0)) clicked = true;
+        }
+    }
+    state.clicks = clicks.slice();
     var trig = dash_clientside.callback_context.triggered_id;
     var index = null;
     if (trig && typeof trig === "object") {
@@ -568,21 +603,38 @@ function(_clicks) {
             index = null;
         }
     }
-    if (index && Object.prototype.hasOwnProperty.call(styles, index)) {
-        active = index;
+    if (!velocityOk && index === "streamlines") index = null;
+    if (clicked && index && Object.prototype.hasOwnProperty.call(styles, index)) {
+        if (index === state.active) state.open = !state.open;
+        else {
+            state.active = index;
+            state.open = true;
+        }
     }
+    if (!velocityOk && state.active === "streamlines") state.active = fallback;
+    if (!Object.prototype.hasOwnProperty.call(styles, state.active)) state.active = fallback;
+    var chosen = styles[state.active].map(copyStyle);
+    if (!state.open) {
+        var panelCount = chosen.length / 2;
+        for (var p = 0; p < panelCount; p++) chosen[p].display = "none";
+    }
+    if (!velocityOk) chosen[streamButton].display = "none";
     setTimeout(function () {
         window.dispatchEvent(new Event("resize"));
         if (window.Plotly) {
-            var plots = document.querySelectorAll("#panel-window .js-plotly-plot");
-            for (var i = 0; i < plots.length; i++) {
-                window.Plotly.Plots.resize(plots[i]);
-            }
+            var plots = document.querySelectorAll(".js-plotly-plot");
+            for (var n = 0; n < plots.length; n++) window.Plotly.Plots.resize(plots[n]);
         }
     }, 40);
-    return styles[active];
+    return chosen.concat([copyStyle(state.open ? rowOpen : rowClosed)]);
 }
-""" % (json.dumps(_STYLE_BY_TAB), json.dumps(_DEFAULT_CONTROL))
+""" % (
+    json.dumps(_STYLE_BY_TAB),
+    json.dumps(_DEFAULT_CONTROL),
+    json.dumps(_CONTROL_ROW_STYLE),
+    json.dumps({**_CONTROL_ROW_STYLE, "display": "none"}),
+    _STREAM_BUTTON,
+)
 
 
 app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color": "#222"}, children=[
@@ -593,6 +645,7 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="slice-revision", data=0),
     dcc.Store(id="slice-box"),
     dcc.Store(id="depth-box"),
+    dcc.Store(id="has-velocity", data=False),
     html.Div(id="banner"),
     html.Div(id="status", style={"margin": "8px 16px", "color": "#444"}),
     html.Div(
@@ -612,7 +665,11 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
                         id={"type": "control-tab", "index": key},
                         n_clicks=0,
                         type="button",
-                        style=_tab_style(key == _DEFAULT_CONTROL),
+                        title="Show this control. Click the same button again to hide the row.",
+                        style={
+                            **_tab_style(key == _DEFAULT_CONTROL),
+                            **({"display": "none"} if key == "streamlines" else {}),
+                        },
                     )
                     for key, label in _CONTROL_TABS
                 ],
@@ -628,14 +685,8 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
         ],
     ),
     html.Div(
-        style={
-            "position": "relative",
-            "margin": "0 12px 10px",
-            "background": "#f6f4fb",
-            "border": "1px solid #d9d4ea",
-            "borderTop": "3px solid #4E477F",
-            "borderRadius": "6px",
-        },
+        id="control-row",
+        style=_CONTROL_ROW_STYLE,
         children=[
             html.Div([
                 html.Label("Slice direction", style=_LABEL),
@@ -801,6 +852,7 @@ app.clientside_callback(
     _SWITCH_CONTROL,
     _control_outputs(),
     Input({"type": "control-tab", "index": ALL}, "n_clicks"),
+    Input("has-velocity", "data"),
 )
 
 
@@ -835,6 +887,7 @@ def check_auth():
     Output("window", "value"),
     Output("save-view", "style"),
     Output("stream-note", "children"),
+    Output("has-velocity", "data"),
     Input("url", "search"),
 )
 def load_dataset(search):
@@ -852,6 +905,7 @@ def load_dataset(search):
             0, 1, 0.01, [0, 1],
             _save_style(False),
             "",
+            False,
         )
     direction = int(prefs.get("direction", 2)) if int(prefs.get("direction", 2) or 2) in (0, 1, 2) else 2
     if len(CACHE.logic_shape) < 3:
@@ -883,8 +937,9 @@ def load_dataset(search):
             can_save = user_owns_dataset(document, current_user_email())
         except Exception as ex:
             print(f"[VolumeExplorer] owner check failed: {ex}")
+    has_velocity = bool(CACHE.velocity) and len(CACHE.logic_shape) >= 3
     velocity_note = ""
-    if not CACHE.velocity:
+    if not has_velocity:
         velocity_note = "Streamlines need a velocity field (a vector field, or u, v, and w). This dataset is scalar only."
     meta = {
         "uuid": uuid,
@@ -892,7 +947,7 @@ def load_dataset(search):
         "logic_shape": list(CACHE.logic_shape),
         "saved_offset": offset,
         "scalar_field": CACHE.scalar_field,
-        "has_velocity": bool(CACHE.velocity),
+        "has_velocity": has_velocity,
         "can_save": can_save,
     }
     return (
@@ -911,6 +966,7 @@ def load_dataset(search):
         [vmin, vmax],
         _save_style(can_save),
         velocity_note,
+        has_velocity,
     )
 
 
