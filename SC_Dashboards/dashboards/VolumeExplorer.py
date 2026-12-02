@@ -318,7 +318,10 @@ def _histogram_figure(values, vmin, vmax):
     return fig
 
 
-def _volume_view(volume, vectors, vmin, vmax, seeds, show_lines, preset, depth_axis=2, caption=None, token_extra=""):
+def _volume_view(
+    volume, vectors, vmin, vmax, seeds, show_lines, preset, depth_axis=2, caption=None, token_extra="",
+    zero_at_top=True,
+):
     if dash_vtk is None:
         return html.Div("vtk.js is not installed in this dashboard image.")
     data_min, data_max = finite_minmax(volume)
@@ -378,8 +381,11 @@ def _volume_view(volume, vectors, vmin, vmax, seeds, show_lines, preset, depth_a
                 note = f"Streamlines failed: {ex}"
     # Default camera looks straight down the thin axis, so the volume reads as a slice.
     # An oblique position is reframed by vtk.js onto the dataset center.
+    # Index 0 of the depth axis is the origin. Point that axis up or down to match
+    # the depth plot's "Depth 0 at top" box: ocean layer 0 stays at the top.
+    axis = int(depth_axis) if int(depth_axis) in (0, 1, 2) else 2
     up = [0.0, 0.0, 0.0]
-    up[int(depth_axis) if int(depth_axis) in (0, 1, 2) else 2] = 1.0
+    up[axis] = -1.0 if zero_at_top else 1.0
     view = dash_vtk.View(
         id=f"volume-view-{token}",
         children=children,
@@ -415,7 +421,7 @@ def _crop_xyz(volume, logic_shape, box):
 
 def _focused_volume_pane(
     timestep, direction, depth_axis, logic_shape, vmin, vmax, palette,
-    show_lines, slice_box, depth_box, volume_quality,
+    show_lines, slice_box, depth_box, volume_quality, zero_at_top=True,
 ):
     """Volume of the slice view through the depth view, at the chosen detail."""
     requested = int(volume_quality if volume_quality is not None else -4)
@@ -443,13 +449,17 @@ def _focused_volume_pane(
         detail += f" (the view is still large for {requested})"
     if int(stride) > 1:
         detail += f", thinned {int(stride)}×"
+    top = "0 at the top" if zero_at_top else "0 at the bottom"
     caption = (
         f"One timestep. Vertical axis is {depth_name} depth "
         f"{box[0][depth_axis]}–{max(box[1][depth_axis] - 1, box[0][depth_axis])}, "
-        f"the range on the depth plot. The other two axes are the top-left view. "
+        f"{top}, the same way the depth plot is drawn. The other two axes are the top-left view. "
         f"Volume {detail}. Color uses the value range."
     )
-    token = f"{used}_{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}"
+    token = (
+        f"{used}_{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}_"
+        f"{'top' if zero_at_top else 'bottom'}"
+    )
     seeds = []
     draw_lines = bool(show_lines and vectors is not None)
     if draw_lines:
@@ -457,6 +467,7 @@ def _focused_volume_pane(
     return _volume_view(
         volume, vectors, float(vmin), float(vmax), seeds, draw_lines,
         palette_record(palette)["vtk"], depth_axis, caption=caption, token_extra=token,
+        zero_at_top=zero_at_top,
     )
 
 
@@ -1207,7 +1218,7 @@ def render_views(
             )
             volume_pane = _focused_volume_pane(
                 timestep, direction, depth_axis, logic_shape, float(vmin), float(vmax), palette,
-                show_lines, slice_box, depth_box, volume_quality,
+                show_lines, slice_box, depth_box, volume_quality, zero_at_top,
             )
         except Exception as ex:
             print(f"[VolumeExplorer] coarse volume failed: {ex}")
@@ -1328,6 +1339,7 @@ def recolor_for_window(
         volume_pane = _focused_volume_pane(
             timestep, direction, depth_axis, logic_shape, float(vmin), float(vmax), palette,
             "on" in (streamlines or []), slice_box, depth_box, volume_quality,
+            "top" in (zero_top or []),
         )
     except Exception as ex:
         print(f"[VolumeExplorer] volume recolor failed: {ex}")
@@ -1724,9 +1736,13 @@ def track_depth_view(relayout):
     State("window", "value"),
     State("streamlines", "value"),
     State("depth-axis", "value"),
+    State("depth-zero-top", "value"),
     prevent_initial_call=True,
 )
-def refresh_focused_volume(slice_box, depth_box, volume_quality, meta, direction, timestep, palette, window, streamlines, depth_axis):
+def refresh_focused_volume(
+    slice_box, depth_box, volume_quality, meta, direction, timestep, palette, window, streamlines, depth_axis,
+    zero_top,
+):
     if not meta or CACHE.db is None:
         return no_update
     logic_shape = tuple(meta.get("logic_shape") or CACHE.logic_shape or ())
@@ -1737,6 +1753,7 @@ def refresh_focused_volume(slice_box, depth_box, volume_quality, meta, direction
         return _focused_volume_pane(
             int(timestep or 0), direction, depth_axis, logic_shape, float(vmin), float(vmax), palette,
             "on" in (streamlines or []), slice_box, depth_box, volume_quality,
+            "top" in (zero_top or []),
         )
     except Exception as ex:
         print(f"[VolumeExplorer] focused volume failed: {ex}")
