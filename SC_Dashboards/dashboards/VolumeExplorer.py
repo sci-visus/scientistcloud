@@ -1072,6 +1072,17 @@ app.clientside_callback(
         window._veTfPreset = presets[palette] || presets.Viridis || "Viridis (matplotlib)";
         var pair = windowValue || [0, 1];
         window._veTfRange = [Number(pair[0]), Number(pair[1])];
+        function widgetOn(state) {
+            if (!state || typeof state !== "object") return null;
+            if (typeof state.getActor === "function") return state;
+            var keys = Object.keys(state);
+            for (var i = 0; i < keys.length; i++) {
+                var value = state[keys[i]];
+                if (value && typeof value.getActor === "function") return value;
+                if (value && value.current && typeof value.current.getActor === "function") return value.current;
+            }
+            return null;
+        }
         function controllerFrom(node) {
             var el = node;
             while (el) {
@@ -1081,14 +1092,16 @@ app.clientside_callback(
                     if (name.indexOf("__reactFiber") !== 0 && name.indexOf("__reactInternalInstance") !== 0) continue;
                     var fiber = el[name];
                     var guard = 0;
-                    while (fiber && guard < 60) {
-                        var state = fiber.stateNode;
-                        if (state && typeof state === "object") {
-                            var fields = ["controllerWidget", "volumeController", "controller"];
-                            for (var f = 0; f < fields.length; f++) {
-                                var widget = state[fields[f]];
-                                if (widget && typeof widget.getActor === "function") return widget;
-                            }
+                    while (fiber && guard < 80) {
+                        var found = widgetOn(fiber.stateNode);
+                        if (found) return found;
+                        var hook = fiber.memoizedState;
+                        var hguard = 0;
+                        while (hook && hguard < 30) {
+                            found = widgetOn(hook.memoizedState);
+                            if (found) return found;
+                            hook = hook.next;
+                            hguard += 1;
                         }
                         fiber = fiber.return;
                         guard += 1;
@@ -1129,24 +1142,44 @@ app.clientside_callback(
             }
             render(widget);
         }
+        function paintRepresentation() {
+            var root = document.getElementById("volume-pane");
+            if (!root || !window.dash_clientside || !window.dash_clientside.set_props) return;
+            var sel = root.querySelector(".js-color-preset");
+            if (sel && sel._veUserPreset) return;
+            var rep = root.querySelector("[id^='volume-rep-']");
+            if (!rep) return;
+            // The editor overwrites the colormap during mount. Setting the same
+            // preset again is ignored, so step away and back, which is the
+            // update a palette change already performs.
+            window.dash_clientside.set_props(rep.id, {colorMapPreset: "Grayscale"});
+            setTimeout(function() {
+                var live = root.querySelector(".js-color-preset");
+                if (live && live._veUserPreset) return;
+                window.dash_clientside.set_props(rep.id, {
+                    colorMapPreset: window._veTfPreset,
+                    colorDataRange: [window._veTfRange[0], window._veTfRange[1]]
+                });
+                if (live && live.value !== window._veTfPreset) live.value = window._veTfPreset;
+            }, 60);
+        }
         function apply() {
             var root = document.getElementById("volume-pane");
             if (!root) return;
             var sel = root.querySelector(".js-color-preset");
             if (!sel) return;
-            var widget = controllerFrom(sel);
-            if (!widget) return;
-            var stamp = window._veTfPreset + ":" + window._veTfRange.join(",");
-            if (sel._veTfColor === stamp && sel._veTfFilled) return;
             if (!sel._veTfHook) {
                 sel._veTfHook = true;
                 sel.addEventListener("change", function() {
-                    var current = controllerFrom(sel);
-                    if (current) mapColors(current);
+                    if (sel._veTfForcing) {
+                        var current = controllerFrom(sel);
+                        if (current) mapColors(current);
+                        return;
+                    }
+                    sel._veUserPreset = true;
                 });
             }
-            if (sel._veTfColor !== stamp) {
-                sel._veTfColor = stamp;
+            if (!sel._veUserPreset && sel.value !== window._veTfPreset) {
                 var options = sel.options || [];
                 var found = false;
                 for (var i = 0; i < options.length; i++) {
@@ -1161,13 +1194,14 @@ app.clientside_callback(
                     opt.text = window._veTfPreset;
                     sel.appendChild(opt);
                 }
-                if (sel.value !== window._veTfPreset) {
-                    sel.value = window._veTfPreset;
-                    try { sel.dispatchEvent(new Event("change")); } catch (err) {}
-                }
-                mapColors(widget);
+                sel._veTfForcing = true;
+                sel.value = window._veTfPreset;
+                try { sel.dispatchEvent(new Event("change")); } catch (err) {}
+                sel._veTfForcing = false;
             }
-            if (!sel._veTfFilled) {
+            var widget = controllerFrom(sel);
+            if (widget && !sel._veUserPreset) mapColors(widget);
+            if (widget && !sel._veTfFilled) {
                 sel._veTfFilled = true;
                 var shadow = root.querySelector(".js-shadow");
                 if (shadow && shadow.value !== "0") {
@@ -1179,10 +1213,29 @@ app.clientside_callback(
                     edge.value = "0";
                     try { edge.dispatchEvent(new Event("input")); } catch (err) {}
                 }
-                if (widget) fillVolume(widget);
+                fillVolume(widget);
             }
         }
-        apply();
+        function kick() {
+            apply();
+            var root = document.getElementById("volume-pane");
+            var sel = root && root.querySelector(".js-color-preset");
+            var rep = root && root.querySelector("[id^='volume-rep-']");
+            if (!rep) return;
+            var key = rep.id + ":" + window._veTfPreset + ":" + window._veTfRange.join(",");
+            if (window._veTfKick === key) return;
+            window._veTfKick = key;
+            [120, 500].forEach(function(delay) {
+                setTimeout(function() {
+                    var live = document.querySelector("#volume-pane .js-color-preset");
+                    if (live && live._veUserPreset) return;
+                    if (live && live.value === window._veTfPreset && delay !== 120) return;
+                    paintRepresentation();
+                    apply();
+                }, delay);
+            });
+        }
+        kick();
         if (!window._veTfWatch) {
             window._veTfWatch = true;
             new MutationObserver(apply).observe(document.body, {childList: true, subtree: true});
