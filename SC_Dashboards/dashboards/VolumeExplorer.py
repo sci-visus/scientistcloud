@@ -1062,8 +1062,9 @@ app.clientside_callback(
 )
 
 
-# The volume's opacity editor resets the color map to rainbow on the full data
-# range. Put the slice palette back, mapped across the value window.
+# The opacity editor's startup path is a narrow bump, shadow, and edge lighting
+# on the rainbow map. That draws a shell. The filled volume uses the slice
+# palette across the value window, with shadow and edge lighting off.
 app.clientside_callback(
     """
     function(palette, windowValue) {
@@ -1071,69 +1072,115 @@ app.clientside_callback(
         window._veTfPreset = presets[palette] || presets.Viridis || "Viridis (matplotlib)";
         var pair = windowValue || [0, 1];
         window._veTfRange = [Number(pair[0]), Number(pair[1])];
-        function widgetFrom(node) {
-            var names = Object.keys(node);
-            var key = null;
-            for (var i = 0; i < names.length; i++) {
-                if (names[i].indexOf("__reactFiber") === 0 || names[i].indexOf("__reactInternalInstance") === 0) {
-                    key = names[i];
-                    break;
-                }
-            }
-            var fiber = key && node[key];
-            var guard = 0;
-            while (fiber && guard < 40) {
-                var state = fiber.stateNode;
-                if (state && typeof state === "object") {
-                    var fields = ["controllerWidget", "volumeController", "controller"];
-                    for (var f = 0; f < fields.length; f++) {
-                        var widget = state[fields[f]];
-                        if (widget && typeof widget.getActor === "function") return widget;
+        function controllerFrom(node) {
+            var el = node;
+            while (el) {
+                var names = Object.keys(el);
+                for (var i = 0; i < names.length; i++) {
+                    var name = names[i];
+                    if (name.indexOf("__reactFiber") !== 0 && name.indexOf("__reactInternalInstance") !== 0) continue;
+                    var fiber = el[name];
+                    var guard = 0;
+                    while (fiber && guard < 60) {
+                        var state = fiber.stateNode;
+                        if (state && typeof state === "object") {
+                            var fields = ["controllerWidget", "volumeController", "controller"];
+                            for (var f = 0; f < fields.length; f++) {
+                                var widget = state[fields[f]];
+                                if (widget && typeof widget.getActor === "function") return widget;
+                            }
+                        }
+                        fiber = fiber.return;
+                        guard += 1;
                     }
                 }
-                fiber = fiber.return;
-                guard += 1;
+                el = el.parentElement;
             }
             return null;
         }
-        function fixRange(sel) {
-            var widget = widgetFrom(sel);
-            if (!widget) return;
-            var actor = widget.getActor();
+        function render(widget) {
+            var rw = widget.getRenderWindow && widget.getRenderWindow();
+            if (rw && rw.render) rw.render();
+        }
+        function mapColors(widget) {
+            var actor = widget.getActor && widget.getActor();
             if (!actor || !actor.getProperty) return;
             var lut = actor.getProperty().getRGBTransferFunction(0);
             if (!lut || !lut.setMappingRange) return;
             var range = window._veTfRange;
             lut.setMappingRange(range[0], range[1]);
             if (lut.updateRange) lut.updateRange();
-            var rw = widget.getRenderWindow && widget.getRenderWindow();
-            if (rw && rw.render) rw.render();
+            render(widget);
+        }
+        function fillVolume(widget) {
+            var actor = widget.getActor && widget.getActor();
+            if (!actor || !actor.getProperty) return;
+            var property = actor.getProperty();
+            if (property.setShade) property.setShade(false);
+            if (property.setUseGradientOpacity) property.setUseGradientOpacity(0, false);
+            var mapper = actor.getMapper && actor.getMapper();
+            if (mapper) {
+                if (mapper.setAutoAdjustSampleDistances) mapper.setAutoAdjustSampleDistances(true);
+                if (mapper.setSampleDistance) mapper.setSampleDistance(1.0);
+            }
+            var curve = widget.getWidget && widget.getWidget();
+            if (curve && curve.setGaussians) {
+                curve.setGaussians([{position: 0.62, height: 1.0, width: 1.8, xBias: 0.0, yBias: 0.0}]);
+            }
+            render(widget);
         }
         function apply() {
             var root = document.getElementById("volume-pane");
             if (!root) return;
             var sel = root.querySelector(".js-color-preset");
             if (!sel) return;
+            var widget = controllerFrom(sel);
+            if (!widget) return;
             var stamp = window._veTfPreset + ":" + window._veTfRange.join(",");
+            if (sel._veTfColor === stamp && sel._veTfFilled) return;
             if (!sel._veTfHook) {
                 sel._veTfHook = true;
-                sel.addEventListener("change", function() { fixRange(sel); });
+                sel.addEventListener("change", function() {
+                    var current = controllerFrom(sel);
+                    if (current) mapColors(current);
+                });
             }
-            if (sel._veTfStamp === stamp) return;
-            sel._veTfStamp = stamp;
-            var options = sel.options || [];
-            var found = false;
-            for (var i = 0; i < options.length; i++) {
-                if (options[i].value === window._veTfPreset || options[i].text === window._veTfPreset) {
-                    found = true;
-                    break;
+            if (sel._veTfColor !== stamp) {
+                sel._veTfColor = stamp;
+                var options = sel.options || [];
+                var found = false;
+                for (var i = 0; i < options.length; i++) {
+                    if (options[i].value === window._veTfPreset || options[i].text === window._veTfPreset) {
+                        found = true;
+                        break;
+                    }
                 }
+                if (!found) {
+                    var opt = document.createElement("option");
+                    opt.value = window._veTfPreset;
+                    opt.text = window._veTfPreset;
+                    sel.appendChild(opt);
+                }
+                if (sel.value !== window._veTfPreset) {
+                    sel.value = window._veTfPreset;
+                    try { sel.dispatchEvent(new Event("change")); } catch (err) {}
+                }
+                mapColors(widget);
             }
-            if (found && sel.value !== window._veTfPreset) {
-                sel.value = window._veTfPreset;
-                sel.dispatchEvent(new Event("change"));
+            if (!sel._veTfFilled) {
+                sel._veTfFilled = true;
+                var shadow = root.querySelector(".js-shadow");
+                if (shadow && shadow.value !== "0") {
+                    shadow.value = "0";
+                    try { shadow.dispatchEvent(new Event("change")); } catch (err) {}
+                }
+                var edge = root.querySelector(".js-edge");
+                if (edge && Number(edge.value) !== 0) {
+                    edge.value = "0";
+                    try { edge.dispatchEvent(new Event("input")); } catch (err) {}
+                }
+                if (widget) fillVolume(widget);
             }
-            fixRange(sel);
         }
         apply();
         if (!window._veTfWatch) {
