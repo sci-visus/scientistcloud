@@ -232,8 +232,11 @@ body {
   border-left: 1px solid var(--panel-border);
 }
 
+/* Bootstrap utilities such as .d-flex use display !important, so the
+   Datasets row stays painted when a sidebar is collapsed to width 0
+   and overflows onto the dashboard toolbar. */
 .sidebar.collapsed > *:not(.collapse-btn), .details.collapsed > *:not(.collapse-btn) {
-  display: none;
+  display: none !important;
 }
 
 .sidebar .logo {

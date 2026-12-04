@@ -430,6 +430,11 @@ def _volume_view(
         cameraViewUp=up,
     )
     return html.Div([
+        html.Span(
+            f"{axis}-{'top' if zero_at_top else 'bottom'}",
+            id="volume-orient",
+            style={"display": "none"},
+        ),
         html.Div(view, style={"height": "460px", "width": "100%"}),
         html.Div(
             caption or (
@@ -492,10 +497,13 @@ def _focused_volume_pane(
         f"{top}, the same way the depth plot is drawn. The other two axes are the top-left view. "
         f"Volume {detail}. Color uses the same palette as the slice, across the value range."
     )
-    # Timestep is part of the vtk id. Same shape at a new time would otherwise
-    # leave the previous frame on screen.
+    # Timestep, depth axis, and the slice window are part of the vtk id.
+    # Same shape at a new time or a new footprint would otherwise leave the
+    # previous frame on screen. A new id also rebuilds the camera and the
+    # opacity editor; the browser hook puts the user's viewpoint and curve back.
     token = (
-        f"t{int(timestep)}_{used}_{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}_"
+        f"t{int(timestep)}_d{depth_axis}_{used}_"
+        f"{box[0][0]}_{box[1][0]}_{box[0][1]}_{box[1][1]}_{box[0][2]}_{box[1][2]}_"
         f"{'top' if zero_at_top else 'bottom'}"
     )
     seeds = []
@@ -1137,15 +1145,18 @@ app.clientside_callback(
                 if (mapper.setSampleDistance) mapper.setSampleDistance(1.0);
             }
             var curve = widget.getWidget && widget.getWidget();
-            if (curve && curve.setGaussians) {
-                curve.setGaussians([{position: 0.62, height: 1.0, width: 1.8, xBias: 0.0, yBias: 0.0}]);
-            }
+            var saved = window._veTfCustom && window._veTfState && window._veTfState.gaussians;
+            var gaussians = (saved && saved.length)
+                ? saved
+                : [{position: 0.62, height: 1.0, width: 1.8, xBias: 0.0, yBias: 0.0}];
+            if (curve && curve.setGaussians) curve.setGaussians(gaussians);
             render(widget);
         }
         function paintRepresentation() {
             var root = document.getElementById("volume-pane");
             if (!root || !window.dash_clientside || !window.dash_clientside.set_props) return;
             var sel = root.querySelector(".js-color-preset");
+            if (window._veUserPreset && sel) sel._veUserPreset = true;
             if (sel && sel._veUserPreset) return;
             var rep = root.querySelector("[id^='volume-rep-']");
             if (!rep) return;
@@ -1168,6 +1179,7 @@ app.clientside_callback(
             if (!root) return;
             var sel = root.querySelector(".js-color-preset");
             if (!sel) return;
+            if (window._veUserPreset) sel._veUserPreset = true;
             if (!sel._veTfHook) {
                 sel._veTfHook = true;
                 sel.addEventListener("change", function() {
@@ -1177,6 +1189,8 @@ app.clientside_callback(
                         return;
                     }
                     sel._veUserPreset = true;
+                    window._veUserPreset = true;
+                    rememberTf();
                 });
             }
             if (!sel._veUserPreset && sel.value !== window._veTfPreset) {
@@ -1200,45 +1214,301 @@ app.clientside_callback(
                 sel._veTfForcing = false;
             }
             var widget = controllerFrom(sel);
-            if (widget && !sel._veUserPreset) mapColors(widget);
-            if (widget && !sel._veTfFilled) {
-                sel._veTfFilled = true;
-                var shadow = root.querySelector(".js-shadow");
-                if (shadow && shadow.value !== "0") {
-                    shadow.value = "0";
-                    try { shadow.dispatchEvent(new Event("change")); } catch (err) {}
-                }
-                var edge = root.querySelector(".js-edge");
-                if (edge && Number(edge.value) !== 0) {
-                    edge.value = "0";
-                    try { edge.dispatchEvent(new Event("input")); } catch (err) {}
-                }
-                fillVolume(widget);
-            }
+            if (widget) mapColors(widget);
+            restoreTf();
         }
-        function kick() {
-            apply();
+        function copyGaussians(list) {
+            if (!list || !list.length) return null;
+            var out = [];
+            for (var i = 0; i < list.length; i++) {
+                var g = list[i] || {};
+                out.push({
+                    position: Number(g.position),
+                    height: Number(g.height),
+                    width: Number(g.width),
+                    xBias: Number(g.xBias || 0),
+                    yBias: Number(g.yBias || 0)
+                });
+            }
+            return out;
+        }
+        function orientOf(scope) {
+            var el = scope && scope.querySelector ? scope.querySelector("#volume-orient") : null;
+            if (!el && scope && scope.id === "volume-orient") el = scope;
+            if (!el) el = document.getElementById("volume-orient");
+            return el ? (el.textContent || "") : "";
+        }
+        function viewNode(scope) {
+            if (scope && scope.querySelector) {
+                var found = scope.querySelector("[id^='volume-view-']");
+                if (found) return found;
+            }
+            if (scope && scope.id && scope.id.indexOf("volume-view-") === 0) return scope;
+            return document.querySelector("#volume-pane [id^='volume-view-']");
+        }
+        function renderWindowFrom(node) {
+            function apiOn(state) {
+                if (!state || typeof state !== "object") return null;
+                if (state.genericRenderWindow && state.genericRenderWindow.getRenderer) return state.genericRenderWindow;
+                if (state.getRenderer && state.getRenderWindow) return state;
+                var keys;
+                try { keys = Object.keys(state); } catch (err) { return null; }
+                for (var i = 0; i < keys.length; i++) {
+                    var value = state[keys[i]];
+                    if (value && value.getRenderer && value.getRenderWindow) return value;
+                    if (value && value.current && value.current.getRenderer && value.current.getRenderWindow) return value.current;
+                }
+                return null;
+            }
+            var el = node;
+            while (el) {
+                var names = Object.keys(el);
+                for (var n = 0; n < names.length; n++) {
+                    var name = names[n];
+                    if (name.indexOf("__reactFiber") !== 0 && name.indexOf("__reactInternalInstance") !== 0) continue;
+                    var fiber = el[name];
+                    var guard = 0;
+                    while (fiber && guard < 80) {
+                        var found = apiOn(fiber.stateNode);
+                        if (found) return found;
+                        var hook = fiber.memoizedState;
+                        var hguard = 0;
+                        while (hook && hguard < 30) {
+                            found = apiOn(hook.memoizedState);
+                            if (found) return found;
+                            if (hook.memoizedState && hook.memoizedState.current) {
+                                found = apiOn(hook.memoizedState.current);
+                                if (found) return found;
+                            }
+                            hook = hook.next;
+                            hguard += 1;
+                        }
+                        fiber = fiber.return;
+                        guard += 1;
+                    }
+                }
+                el = el.parentElement;
+            }
+            return null;
+        }
+        function isDefaultPose(cam) {
+            var p = cam.getPosition();
+            return Math.abs(p[0] - 1.5) < 0.05 && Math.abs(p[1] + 1.7) < 0.05 && Math.abs(p[2] - 1.2) < 0.05;
+        }
+        function rememberCamera(scope) {
+            var view = viewNode(scope);
+            if (!view) return;
+            var grw = renderWindowFrom(view);
+            if (!grw || !grw.getRenderer) return;
+            var cam = grw.getRenderer().getActiveCamera();
+            if (!cam || isDefaultPose(cam)) return;
+            var p = cam.getPosition();
+            var f = cam.getFocalPoint();
+            var u = cam.getViewUp();
+            var dx = p[0] - f[0], dy = p[1] - f[1], dz = p[2] - f[2];
+            var dist = Math.sqrt(dx * dx + dy * dy + dz * dz) || 1;
+            window._veCamera = {
+                dir: [dx / dist, dy / dist, dz / dist],
+                up: [u[0], u[1], u[2]],
+                viewAngle: cam.getViewAngle(),
+                orient: orientOf(scope)
+            };
+            window._veCameraSaved = true;
+        }
+        function restoreCamera(force) {
+            if (window._veCameraHold || !window._veCameraSaved || !window._veCamera) return;
+            var orient = orientOf(null);
+            if (window._veCamera.orient && orient && window._veCamera.orient !== orient) {
+                window._veCameraSaved = false;
+                window._veCamera = null;
+                return;
+            }
+            var view = viewNode(null);
+            if (!view) return;
+            var grw = renderWindowFrom(view);
+            if (!grw || !grw.getRenderer) return;
+            var renderer = grw.getRenderer();
+            var cam = renderer.getActiveCamera();
+            if (!cam) return;
+            if (isDefaultPose(cam) && !force) return;
+            var f = cam.getFocalPoint();
+            var p = cam.getPosition();
+            var fit = Math.sqrt(
+                (p[0] - f[0]) * (p[0] - f[0]) +
+                (p[1] - f[1]) * (p[1] - f[1]) +
+                (p[2] - f[2]) * (p[2] - f[2])
+            );
+            if (!(fit > 0.5) && !force) return;
+            if (!(fit > 0)) return;
+            var d = window._veCamera.dir;
+            cam.setPosition(f[0] + d[0] * fit, f[1] + d[1] * fit, f[2] + d[2] * fit);
+            var up = window._veCamera.up;
+            cam.setViewUp(up[0], up[1], up[2]);
+            if (window._veCamera.viewAngle) cam.setViewAngle(window._veCamera.viewAngle);
+            if (renderer.resetCameraClippingRange) renderer.resetCameraClippingRange();
+            var rw = grw.getRenderWindow && grw.getRenderWindow();
+            if (rw && rw.render) rw.render();
+        }
+        function rememberTf(scope) {
+            var root = scope && scope.querySelector ? scope : document.getElementById("volume-pane");
+            if (!root) return;
+            var sel = root.querySelector(".js-color-preset");
+            if (!sel) return;
+            var widget = controllerFrom(sel);
+            var curve = widget && widget.getWidget && widget.getWidget();
+            var gaussians = curve && curve.getGaussians ? copyGaussians(curve.getGaussians()) : null;
+            var previous = window._veTfState || {};
+            var shadow = root.querySelector(".js-shadow");
+            var edge = root.querySelector(".js-edge");
+            window._veTfState = {
+                gaussians: gaussians || previous.gaussians || null,
+                shadow: shadow ? String(shadow.value) : (previous.shadow || "0"),
+                edge: edge ? String(edge.value) : (previous.edge || "0"),
+                preset: sel.value || previous.preset || ""
+            };
+        }
+        function isTfTarget(target) {
+            if (!target || !target.closest) return false;
+            if (target.closest(".js-color-preset, .js-shadow, .js-edge")) return true;
+            var preset = document.querySelector("#volume-pane .js-color-preset");
+            var host = preset && preset.parentElement;
+            return !!(host && host.contains(target));
+        }
+        function volumeTarget(target) {
+            var pane = document.getElementById("volume-pane");
+            if (!pane || !target || !pane.contains(target)) return "";
+            if (isTfTarget(target)) return "tf";
+            if (target.closest && target.closest("[id^='volume-view-']")) return "camera";
+            return "";
+        }
+        function restoreTf() {
+            if (window._veTfHold) return;
             var root = document.getElementById("volume-pane");
-            var sel = root && root.querySelector(".js-color-preset");
-            var rep = root && root.querySelector("[id^='volume-rep-']");
-            if (!rep) return;
-            var key = rep.id + ":" + window._veTfPreset + ":" + window._veTfRange.join(",");
-            if (window._veTfKick === key) return;
-            window._veTfKick = key;
-            [120, 500].forEach(function(delay) {
+            if (!root) return;
+            var sel = root.querySelector(".js-color-preset");
+            var rep = root.querySelector("[id^='volume-rep-']");
+            if (!sel || !rep) return;
+            if (window._veUserPreset) sel._veUserPreset = true;
+            var widget = controllerFrom(sel);
+            if (!widget) return;
+            var stamp = rep.id + ":" + (window._veTfCustom ? "custom" : "default");
+            if (sel._veTfStamp === stamp) return;
+            sel._veTfStamp = stamp;
+            var saved = window._veTfState;
+            var useCurve = !!(window._veTfCustom && saved);
+            if ((window._veUserPreset || useCurve) && saved && saved.preset && sel.value !== saved.preset) {
+                var options = sel.options || [];
+                var found = false;
+                for (var i = 0; i < options.length; i++) {
+                    if (options[i].value === saved.preset || options[i].text === saved.preset) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    var opt = document.createElement("option");
+                    opt.value = saved.preset;
+                    opt.text = saved.preset;
+                    sel.appendChild(opt);
+                }
+                sel._veTfForcing = true;
+                sel.value = saved.preset;
+                try { sel.dispatchEvent(new Event("change")); } catch (err) {}
+                sel._veTfForcing = false;
+            }
+            var shadowValue = useCurve && saved.shadow != null ? String(saved.shadow) : "0";
+            var edgeValue = useCurve && saved.edge != null ? String(saved.edge) : "0";
+            window._veTfForcing = true;
+            var shadow = root.querySelector(".js-shadow");
+            if (shadow && shadow.value !== shadowValue) {
+                shadow.value = shadowValue;
+                try { shadow.dispatchEvent(new Event("change")); } catch (err) {}
+            }
+            var edge = root.querySelector(".js-edge");
+            if (edge && String(edge.value) !== edgeValue) {
+                edge.value = edgeValue;
+                try { edge.dispatchEvent(new Event("input")); } catch (err) {}
+            }
+            window._veTfForcing = false;
+            fillVolume(widget);
+            mapColors(widget);
+        }
+        function scheduleRestore() {
+            var view = viewNode(null);
+            if (!view) return;
+            if (window._veRestoreKey === view.id) return;
+            window._veRestoreKey = view.id;
+            [80, 250, 700, 1500].forEach(function(delay) {
                 setTimeout(function() {
                     var live = document.querySelector("#volume-pane .js-color-preset");
-                    if (live && live._veUserPreset) return;
-                    if (live && live.value === window._veTfPreset && delay !== 120) return;
-                    paintRepresentation();
+                    if (live) delete live._veTfStamp;
+                    if (!(live && (live._veUserPreset || window._veUserPreset))) {
+                        if (!(live && live.value === window._veTfPreset && delay !== 80)) paintRepresentation();
+                    }
                     apply();
+                    restoreCamera(delay >= 700);
                 }, delay);
             });
         }
+        function kick() {
+            apply();
+            scheduleRestore();
+        }
         kick();
-        if (!window._veTfWatch) {
-            window._veTfWatch = true;
-            new MutationObserver(apply).observe(document.body, {childList: true, subtree: true});
+        if (!window._veViewWatch) {
+            window._veViewWatch = true;
+            new MutationObserver(function(records) {
+                for (var r = 0; r < records.length; r++) {
+                    var nodes = records[r].removedNodes;
+                    for (var i = 0; i < nodes.length; i++) {
+                        var node = nodes[i];
+                        if (!node || !node.querySelector) continue;
+                        if (node.querySelector("[id^='volume-view-']") || (node.id && node.id.indexOf("volume-view-") === 0)) {
+                            rememberCamera(node);
+                            if (window._veTfCustom || window._veUserPreset) rememberTf(node);
+                        }
+                    }
+                }
+                apply();
+                scheduleRestore();
+            }).observe(document.body, {childList: true, subtree: true});
+            document.addEventListener("pointerdown", function(ev) {
+                var kind = volumeTarget(ev.target);
+                if (kind === "tf") window._veTfHold = true;
+                if (kind === "camera") window._veCameraHold = true;
+            }, true);
+            document.addEventListener("pointerup", function(ev) {
+                var kind = volumeTarget(ev.target);
+                window._veTfHold = false;
+                window._veCameraHold = false;
+                if (kind === "tf") {
+                    window._veTfCustom = true;
+                    rememberTf();
+                }
+                if (kind === "camera") rememberCamera();
+            }, true);
+            document.addEventListener("wheel", function(ev) {
+                if (volumeTarget(ev.target) !== "camera") return;
+                var view = viewNode(null);
+                var viewId = view ? view.id : "";
+                window._veCameraHold = true;
+                clearTimeout(window._veWheelTimer);
+                window._veWheelTimer = setTimeout(function() {
+                    window._veCameraHold = false;
+                    var live = viewNode(null);
+                    if (!live || live.id !== viewId) return;
+                    rememberCamera();
+                }, 200);
+            }, true);
+            document.addEventListener("change", function(ev) {
+                var target = ev.target;
+                if (!target || !target.classList) return;
+                var tracked = target.classList.contains("js-shadow") || target.classList.contains("js-edge");
+                if (!tracked || window._veTfForcing) return;
+                if (!document.getElementById("volume-pane") || !document.getElementById("volume-pane").contains(target)) return;
+                window._veTfCustom = true;
+                rememberTf();
+            }, true);
         }
         return window.dash_clientside.no_update;
     }
