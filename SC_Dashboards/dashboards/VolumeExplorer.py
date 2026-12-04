@@ -30,6 +30,7 @@ from SCLib_Dashboards.SCDash_openvisus_load import (
 from SCLib_Dashboards.SCDash_volume_explorer import (
     PALETTES,
     apply_opacity_window,
+    axis_ranges_from_slice_box,
     compute_streamlines,
     default_scalar_field,
     downsample_2d,
@@ -336,6 +337,41 @@ def _heatmap(image, title, colorscale, vmin, vmax, height=460, x_title="column",
             constrain="domain",
         )
     return fig
+
+
+def _restore_slice_zoom(fig, box, rows, cols):
+    """Open the slice on the saved zoom. Fractions match the box the volume reads."""
+    ranges = axis_ranges_from_slice_box(box, rows, cols)
+    if not ranges:
+        return
+    fig.update_xaxes(range=ranges[0], autorange=False)
+    fig.update_yaxes(range=ranges[1], autorange=False)
+
+
+def _restore_depth_zoom(fig, box):
+    if not isinstance(box, (list, tuple)) or len(box) < 2:
+        return
+    data = getattr(fig, "data", None)
+    if not data or getattr(data[0], "type", "") != "heatmap":
+        return
+    try:
+        fig.update_yaxes(range=[float(box[0]), float(box[1])], autorange=False)
+    except (TypeError, ValueError):
+        return
+
+
+def _opened_view_boxes(slice_box, depth_box, meta):
+    """Use the live zoom. On dataset open, the stores can still be empty, so use the saved one."""
+    triggered = set()
+    for item in (ctx.triggered or []):
+        triggered.add(str(item.get("prop_id") or "").split(".")[0])
+    if "meta" not in triggered:
+        return slice_box, depth_box
+    if slice_box is None:
+        slice_box = (meta or {}).get("saved_slice_box")
+    if depth_box is None:
+        depth_box = (meta or {}).get("saved_depth_box")
+    return slice_box, depth_box
 
 
 def _histogram_figure(values, vmin, vmax):
@@ -1685,6 +1721,7 @@ def check_auth():
     Output("save-view", "style"),
     Output("stream-note", "children"),
     Output("has-velocity", "data"),
+    Output("depth-zero-top", "value"),
     Input("url", "search"),
 )
 def load_dataset(search):
@@ -1703,6 +1740,7 @@ def load_dataset(search):
             _save_style(False),
             "",
             False,
+            ["top"],
         )
     direction = int(prefs.get("direction", 2)) if int(prefs.get("direction", 2) or 2) in (0, 1, 2) else 2
     if len(CACHE.logic_shape) < 3:
@@ -1745,6 +1783,10 @@ def load_dataset(search):
         "name": name,
         "logic_shape": list(CACHE.logic_shape),
         "saved_offset": offset,
+        "saved_direction": direction,
+        "saved_slice_box": prefs.get("slice_box"),
+        "saved_depth_box": prefs.get("depth_box"),
+        "saved_depth_axis": prefs.get("depth_axis", direction),
         "scalar_field": CACHE.scalar_field,
         "has_velocity": has_velocity,
         "can_save": can_save,
@@ -1768,7 +1810,13 @@ def load_dataset(search):
         _save_style(can_save),
         velocity_note,
         has_velocity,
+        ["top"] if prefs.get("depth_zero_top", True) else [],
     )
+    if prefs.get("slice_box") or prefs.get("depth_box"):
+        print(
+            f"[VolumeExplorer] restored view box slice={prefs.get('slice_box')} "
+            f"depth={prefs.get('depth_box')}"
+        )
 
 
 app.clientside_callback(
@@ -1981,6 +2029,7 @@ def render_views(
         )
     direction = int(direction) if int(direction or 0) in (0, 1, 2) else 2
     depth_axis = int(depth_axis) if int(depth_axis if depth_axis is not None else direction) in (0, 1, 2) else direction
+    slice_box, depth_box = _opened_view_boxes(slice_box, depth_box, meta)
     zero_at_top = "top" in (zero_top or [])
     timestep = int(timestep or 0)
     quality = int(quality if quality is not None else -6)
@@ -2013,6 +2062,7 @@ def render_views(
                 "values": np.asarray(image),
             }
             slice_fig = _heatmap(shown, "Slice", colorscale, vmin, vmax)
+            _restore_slice_zoom(slice_fig, slice_box, display.shape[0], display.shape[1])
             _draw_line(slice_fig, points)
             hist = _histogram_figure(image, vmin, vmax)
             transect = _transect_from_points(image, points, step, colorscale, vmin, vmax, depth=False)
@@ -2063,6 +2113,7 @@ def render_views(
             y_title=y_title,
             zoom=f"slice-{direction}-{int(revision or 0)}",
         )
+        _restore_slice_zoom(slice_fig, slice_box, display.shape[0], display.shape[1])
         _draw_line(slice_fig, points)
         hist = _histogram_figure(np.asarray(plane), vmin, vmax)
         try:
@@ -2076,6 +2127,7 @@ def render_views(
                 zero_at_top=zero_at_top, slice_layer=layer,
                 volume_layer=coarse_offset, timestep=timestep,
             )
+            _restore_depth_zoom(transect, depth_box)
             volume_pane = _focused_volume_pane(
                 timestep, direction, depth_axis, logic_shape, float(vmin), float(vmax), palette,
                 show_lines, slice_box, depth_box, volume_quality, zero_at_top,
@@ -2496,10 +2548,16 @@ def _seeds(volume_shape, direction, offset, points, step, plane_shape):
 @app.callback(
     Output("depth-axis", "value"),
     Input("direction", "value"),
+    Input("meta", "data"),
 )
-def follow_slice_axis(direction):
-    """The curtain starts on the same axis as the slice. The dropdown can override it."""
-    return int(direction) if int(direction or 0) in (0, 1, 2) else 2
+def follow_slice_axis(direction, meta):
+    """The curtain starts on the slice axis. Opening a dataset restores its saved axis."""
+    direction = int(direction) if int(direction or 0) in (0, 1, 2) else 2
+    triggered = {str(item.get("prop_id") or "").split(".")[0] for item in (ctx.triggered or [])}
+    saved_axis = (meta or {}).get("saved_depth_axis")
+    if "meta" in triggered and saved_axis in (0, 1, 2):
+        return int(saved_axis)
+    return direction
 
 
 @app.callback(
@@ -2542,7 +2600,20 @@ def _event_range(event, axis):
 
 
 @app.callback(
-    Output("slice-box", "data"),
+    Output("slice-box", "data", allow_duplicate=True),
+    Output("depth-box", "data", allow_duplicate=True),
+    Input("meta", "data"),
+    prevent_initial_call=True,
+)
+def restore_view_boxes(meta):
+    """Put the saved zoom where the volume read already looks."""
+    if not meta:
+        return no_update, no_update
+    return meta.get("saved_slice_box"), meta.get("saved_depth_box")
+
+
+@app.callback(
+    Output("slice-box", "data", allow_duplicate=True),
     Input("slice-view-event", "data"),
     Input("reset-zoom", "n_clicks"),
     State("slice-box", "data"),
@@ -2574,7 +2645,7 @@ def track_slice_view(event, _reset, current):
 
 
 @app.callback(
-    Output("depth-box", "data"),
+    Output("depth-box", "data", allow_duplicate=True),
     Input("depth-view-event", "data"),
     prevent_initial_call=True,
 )
@@ -2635,9 +2706,16 @@ def refresh_focused_volume(
     State("quality", "value"),
     State("palette", "value"),
     State("window", "value"),
+    State("slice-box", "data"),
+    State("depth-box", "data"),
+    State("depth-axis", "value"),
+    State("depth-zero-top", "value"),
     prevent_initial_call=True,
 )
-def save_default(n_clicks, meta, direction, offset, timestep, quality, palette, window):
+def save_default(
+    n_clicks, meta, direction, offset, timestep, quality, palette, window,
+    slice_box, depth_box, depth_axis, zero_top,
+):
     if not n_clicks or not meta:
         return no_update
     record = palette_record(palette)
@@ -2653,12 +2731,23 @@ def save_default(n_clicks, meta, direction, offset, timestep, quality, palette, 
         "range_max": float(vmax),
         "auto_res": True,
         "field": meta.get("scalar_field"),
+        "depth_axis": int(depth_axis) if int(depth_axis or 0) in (0, 1, 2) else 2,
+        "depth_zero_top": "top" in (zero_top or []),
         "transfer_function": {
             "palette": record["openvisus"],
             "window": [float(vmin), float(vmax)],
             "opacity": [[0.0, 0.0], [0.15, 0.25], [1.0, 0.85]],
         },
     }
+    if isinstance(slice_box, dict) and slice_box.get("x") and slice_box.get("y"):
+        prefs["slice_box"] = {"x": list(slice_box["x"]), "y": list(slice_box["y"])}
+    if isinstance(depth_box, (list, tuple)) and len(depth_box) >= 2:
+        prefs["depth_box"] = [float(depth_box[0]), float(depth_box[1])]
+    if prefs.get("slice_box") or prefs.get("depth_box"):
+        print(
+            f"[VolumeExplorer] saving view box slice={prefs.get('slice_box')} "
+            f"depth={prefs.get('depth_box')}"
+        )
     ok, message = save_dataset_view_prefs(
         COLLECTION, meta.get("prefs_uuid") or meta.get("uuid"), prefs, current_user_email(),
     )
