@@ -1019,10 +1019,14 @@ class ViewerManager {
             return;
         }
 
-        // Mongo uuid for dashboard auth when viewer uuid is a remote link id
-        const details = window.datasetManager?.currentDataset?.details;
+        // Mongo uuid for the saved default view when the viewer uuid is a remote link.
+        // The public portal keeps that record on publicDatasetManager, not datasetManager.
+        const details = window.datasetManager?.currentDataset?.details
+            || this.currentDataset?.details
+            || window.publicDatasetManager?.currentDataset
+            || null;
         const mongoUuid = (details && (details.uuid || details.id)) || null;
-        const authPortalUuid = (mongoUuid && mongoUuid !== datasetUuid) ? mongoUuid : null;
+        const authPortalUuid = (mongoUuid && String(mongoUuid) !== String(datasetUuid)) ? mongoUuid : null;
 
         // Generate viewer URL using the url_template
         let viewerUrl = this.generateViewerUrl(

@@ -885,11 +885,13 @@ class PublicDatasetManager {
 
                         const viewer = window.viewerManager.viewers[dashboardType];
                         if (viewer && viewer.url_template) {
+                            const mongoUuid = dataset.uuid || dataset.id || '';
                             const dashboardUrl = window.viewerManager.generateViewerUrl(
                                 effectiveUuid,
                                 datasetServer,
                                 datasetName,
-                                viewer.url_template
+                                viewer.url_template,
+                                mongoUuid && String(mongoUuid) !== String(effectiveUuid) ? mongoUuid : null
                             );
                             window.open(dashboardUrl, '_blank');
                             return;

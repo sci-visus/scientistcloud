@@ -239,12 +239,16 @@ function sc_build_dashboard_destination_url(
 
     $conn = sc_resolve_dashboard_connection($dataset);
     $name = (string)($dataset['name'] ?? '');
+    $mongoUuid = trim((string)($dataset['uuid'] ?? $dataset['id'] ?? ''));
 
     $path = str_replace(
         ['{uuid}', '{server}', '{name}'],
         [rawurlencode($conn['dataset_uuid']), rawurlencode($conn['dataset_server']), rawurlencode($name)],
         $urlTemplate
     );
+    if ($mongoUuid !== '' && $mongoUuid !== $conn['dataset_uuid']) {
+        $path .= (str_contains($path, '?') ? '&' : '?') . 'portal_uuid=' . rawurlencode($mongoUuid);
+    }
 
     $dashId = strtolower((string)($dash['id'] ?? $dashboardType));
     $isOrnl = ($dashId === 'ornl_chess_strain' || sc_dataset_is_ornl_chess_strain($dataset));

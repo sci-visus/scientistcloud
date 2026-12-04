@@ -21,9 +21,11 @@ from flask import Flask, jsonify, request
 import plotly.graph_objects as go
 
 from SCLib_Dashboards.SCDash_openvisus_load import (
+    find_dataset_document,
     load_dataset_view_prefs,
     resolve_openvisus_load_target,
     save_dataset_view_prefs,
+    user_owns_dataset,
 )
 from SCLib_Dashboards.SCDash_volume_explorer import (
     PALETTES,
@@ -147,10 +149,15 @@ def current_user_email():
 
 def _query(search):
     params = parse_qs(unquote(search or "").lstrip("?"))
+    uuid = (params.get("uuid") or [None])[0]
+    portal_uuid = (params.get("portal_uuid") or [None])[0]
+    # Saved view settings live on the portal dataset. A public link can put the
+    # remote IDX URL in uuid and the Mongo id in portal_uuid.
     return (
-        (params.get("uuid") or [None])[0],
+        uuid,
         (params.get("server") or ["false"])[0],
         (params.get("name") or [""])[0],
+        portal_uuid or uuid,
     )
 
 
@@ -221,7 +228,7 @@ def _local_idx_path(path):
 
 
 def _open_dataset(search):
-    uuid, server_flag, name = _query(search)
+    uuid, server_flag, name, prefs_uuid = _query(search)
     local_path = ""
     if _LOCAL_DEV and _LOCAL_DATASET:
         local_path = _local_idx_path(_LOCAL_DATASET)
@@ -255,8 +262,8 @@ def _open_dataset(search):
             f"[VolumeExplorer] loaded shape={CACHE.logic_shape} "
             f"timesteps={CACHE.timesteps} velocity={CACHE.velocity}"
         )
-    prefs = load_dataset_view_prefs(COLLECTION, uuid) or {}
-    return uuid, name or "", prefs
+    prefs = load_dataset_view_prefs(COLLECTION, prefs_uuid) or {}
+    return uuid, name or "", prefs, prefs_uuid
 
 
 def _volume_key(timestep, quality):
@@ -1682,7 +1689,7 @@ def check_auth():
 )
 def load_dataset(search):
     try:
-        uuid, name, prefs = _open_dataset(search)
+        uuid, name, prefs, prefs_uuid = _open_dataset(search)
     except Exception as ex:
         print(f"[VolumeExplorer] load failed: {ex}")
         traceback.print_exc()
@@ -1722,8 +1729,9 @@ def load_dataset(search):
     can_save = False
     if COLLECTION is not None:
         try:
-            document = COLLECTION.find_one({"uuid": uuid}, {"user": 1, "user_email": 1, "owner": 1, "user_id": 1})
-            from SCLib_Dashboards.SCDash_openvisus_load import user_owns_dataset
+            document = find_dataset_document(
+                COLLECTION, prefs_uuid, {"user": 1, "user_email": 1, "owner": 1, "user_id": 1},
+            )
             can_save = user_owns_dataset(document, current_user_email())
         except Exception as ex:
             print(f"[VolumeExplorer] owner check failed: {ex}")
@@ -1733,6 +1741,7 @@ def load_dataset(search):
         velocity_note = "Streamlines need a velocity field (a vector field, or u, v, and w). This dataset is scalar only."
     meta = {
         "uuid": uuid,
+        "prefs_uuid": prefs_uuid,
         "name": name,
         "logic_shape": list(CACHE.logic_shape),
         "saved_offset": offset,
@@ -2650,7 +2659,9 @@ def save_default(n_clicks, meta, direction, offset, timestep, quality, palette, 
             "opacity": [[0.0, 0.0], [0.15, 0.25], [1.0, 0.85]],
         },
     }
-    ok, message = save_dataset_view_prefs(COLLECTION, meta.get("uuid"), prefs, current_user_email())
+    ok, message = save_dataset_view_prefs(
+        COLLECTION, meta.get("prefs_uuid") or meta.get("uuid"), prefs, current_user_email(),
+    )
     return message
 
 
