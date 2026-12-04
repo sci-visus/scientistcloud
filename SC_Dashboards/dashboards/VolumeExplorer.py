@@ -752,6 +752,7 @@ app.layout = html.Div(style={"background": "white", "minHeight": "100vh", "color
     dcc.Store(id="palette-paint"),
     dcc.Store(id="square-fit"),
     dcc.Store(id="volume-tf"),
+    dcc.Store(id="volume-tf-edit"),
     dcc.Store(id="time-playing", data=False),
     dcc.Store(id="time-step-request"),
     html.Div(id="banner"),
@@ -1118,7 +1119,21 @@ app.clientside_callback(
 # palette across the value window, with shadow and edge lighting off.
 app.clientside_callback(
     """
-    function(palette, windowValue) {
+    function(palette, windowValue, meta) {
+        var datasetId = meta && meta.uuid;
+        if (datasetId && window._veTfForUuid !== datasetId) {
+            window._veTfForUuid = datasetId;
+            var savedTf = meta.saved_volume_tf;
+            if (savedTf && savedTf.gaussians && savedTf.gaussians.length) {
+                window._veTfState = savedTf;
+                window._veTfCustom = true;
+                window._veUserPreset = !!savedTf.user_preset;
+            } else {
+                window._veTfState = null;
+                window._veTfCustom = false;
+                window._veUserPreset = false;
+            }
+        }
         var presets = %s;
         window._veTfPreset = presets[palette] || presets.Viridis || "Viridis (matplotlib)";
         var pair = windowValue || [0, 1];
@@ -1407,8 +1422,12 @@ app.clientside_callback(
                 gaussians: gaussians || previous.gaussians || null,
                 shadow: shadow ? String(shadow.value) : (previous.shadow || "0"),
                 edge: edge ? String(edge.value) : (previous.edge || "0"),
-                preset: sel.value || previous.preset || ""
+                preset: sel.value || previous.preset || "",
+                user_preset: !!window._veUserPreset
             };
+            if (window.dash_clientside && window.dash_clientside.set_props && window._veTfState.gaussians) {
+                window.dash_clientside.set_props("volume-tf-edit", {data: window._veTfState});
+            }
         }
         function isTfTarget(target) {
             if (!target || !target.closest) return false;
@@ -1559,6 +1578,7 @@ app.clientside_callback(
     Output("volume-tf", "data"),
     Input("palette", "value"),
     Input("window", "value"),
+    Input("meta", "data"),
 )
 
 
@@ -1787,6 +1807,8 @@ def load_dataset(search):
         "saved_slice_box": prefs.get("slice_box"),
         "saved_depth_box": prefs.get("depth_box"),
         "saved_depth_axis": prefs.get("depth_axis", direction),
+        "saved_polyline": prefs.get("polyline"),
+        "saved_volume_tf": _saved_volume_tf(prefs.get("transfer_function")),
         "scalar_field": CACHE.scalar_field,
         "has_velocity": has_velocity,
         "can_save": can_save,
@@ -1960,6 +1982,60 @@ def window_from_histogram(selected, lower, upper):
     return span
 
 
+def _transfer_prefs(palette, vmin, vmax, volume_tf):
+    """Slice palette and value window, plus the editor curve when the user changed it."""
+    transfer = {"palette": palette, "window": [float(vmin), float(vmax)]}
+    if not isinstance(volume_tf, dict) or not volume_tf.get("gaussians"):
+        return transfer
+    transfer["gaussians"] = list(volume_tf.get("gaussians"))
+    transfer["shadow"] = str(volume_tf.get("shadow", "0"))
+    transfer["edge"] = str(volume_tf.get("edge", "0"))
+    if volume_tf.get("preset"):
+        transfer["preset"] = str(volume_tf.get("preset"))[:80]
+    transfer["user_preset"] = bool(volume_tf.get("user_preset"))
+    return transfer
+
+
+def _saved_volume_tf(transfer):
+    """The editor curve, when a save captured one. The default fill has no gaussians."""
+    if not isinstance(transfer, dict) or not transfer.get("gaussians"):
+        return None
+    return {
+        "gaussians": transfer.get("gaussians"),
+        "shadow": str(transfer.get("shadow", "0")),
+        "edge": str(transfer.get("edge", "0")),
+        "preset": transfer.get("preset") or "",
+        "user_preset": bool(transfer.get("user_preset")),
+    }
+
+
+def _polyline_fractions(points):
+    """Line corners as fractions of the slice on screen."""
+    vertices = _line_vertices(points)
+    display = (CACHE.plane or {}).get("display")
+    if len(vertices) < 2 or display is None:
+        return None
+    row_span = max(int(display.shape[0]) - 1, 1)
+    col_span = max(int(display.shape[1]) - 1, 1)
+    saved = []
+    for pt in vertices[:64]:
+        saved.append({
+            "row": min(max(float(pt["row"]) / row_span, 0.0), 1.0),
+            "col": min(max(float(pt["col"]) / col_span, 0.0), 1.0),
+        })
+    return saved
+
+
+def _polyline_pixels(fractions, display):
+    row_span = max(int(display.shape[0]) - 1, 1)
+    col_span = max(int(display.shape[1]) - 1, 1)
+    return {"points": [
+        {"row": float(pt["row"]) * row_span, "col": float(pt["col"]) * col_span}
+        for pt in fractions
+        if isinstance(pt, dict) and "row" in pt and "col" in pt
+    ]}
+
+
 def _line_vertices(points):
     if not isinstance(points, dict):
         return []
@@ -1970,7 +2046,29 @@ def _line_vertices(points):
 
 
 @app.callback(
-    Output("transect-points", "data"),
+    Output("transect-points", "data", allow_duplicate=True),
+    Input("slice-graph", "figure"),
+    State("meta", "data"),
+    State("transect-points", "data"),
+    prevent_initial_call=True,
+)
+def restore_polyline(_figure, meta, current):
+    """The first real slice places the saved line. A cleared line stays cleared."""
+    if isinstance(current, dict) or not meta:
+        return no_update
+    saved = meta.get("saved_polyline")
+    display = (CACHE.plane or {}).get("display")
+    if not saved or display is None:
+        return no_update
+    points = _polyline_pixels(saved, display)
+    if len(points["points"]) < 2:
+        return no_update
+    print(f"[VolumeExplorer] restored polyline corners={len(points['points'])}")
+    return points
+
+
+@app.callback(
+    Output("transect-points", "data", allow_duplicate=True),
     Input("slice-graph", "clickData"),
     Input("clear-line", "n_clicks"),
     State("transect-points", "data"),
@@ -2710,11 +2808,13 @@ def refresh_focused_volume(
     State("depth-box", "data"),
     State("depth-axis", "value"),
     State("depth-zero-top", "value"),
+    State("transect-points", "data"),
+    State("volume-tf-edit", "data"),
     prevent_initial_call=True,
 )
 def save_default(
     n_clicks, meta, direction, offset, timestep, quality, palette, window,
-    slice_box, depth_box, depth_axis, zero_top,
+    slice_box, depth_box, depth_axis, zero_top, transect, volume_tf,
 ):
     if not n_clicks or not meta:
         return no_update
@@ -2733,20 +2833,20 @@ def save_default(
         "field": meta.get("scalar_field"),
         "depth_axis": int(depth_axis) if int(depth_axis or 0) in (0, 1, 2) else 2,
         "depth_zero_top": "top" in (zero_top or []),
-        "transfer_function": {
-            "palette": record["openvisus"],
-            "window": [float(vmin), float(vmax)],
-            "opacity": [[0.0, 0.0], [0.15, 0.25], [1.0, 0.85]],
-        },
+        "transfer_function": _transfer_prefs(record["openvisus"], vmin, vmax, volume_tf),
     }
+    polyline = _polyline_fractions(transect)
+    if polyline:
+        prefs["polyline"] = polyline
     if isinstance(slice_box, dict) and slice_box.get("x") and slice_box.get("y"):
         prefs["slice_box"] = {"x": list(slice_box["x"]), "y": list(slice_box["y"])}
     if isinstance(depth_box, (list, tuple)) and len(depth_box) >= 2:
         prefs["depth_box"] = [float(depth_box[0]), float(depth_box[1])]
-    if prefs.get("slice_box") or prefs.get("depth_box"):
+    if prefs.get("slice_box") or prefs.get("depth_box") or prefs.get("polyline") or volume_tf:
         print(
             f"[VolumeExplorer] saving view box slice={prefs.get('slice_box')} "
-            f"depth={prefs.get('depth_box')}"
+            f"depth={prefs.get('depth_box')} line={len(prefs.get('polyline') or [])} "
+            f"transfer={'edited' if volume_tf else 'default'}"
         )
     ok, message = save_dataset_view_prefs(
         COLLECTION, meta.get("prefs_uuid") or meta.get("uuid"), prefs, current_user_email(),
