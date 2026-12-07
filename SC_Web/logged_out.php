@@ -51,6 +51,7 @@ $switchAccountUrl = getPortalLoginUrl(true);
             <a href="<?php echo htmlspecialchars($switchAccountUrl); ?>" class="btn btn-outline-secondary">
                 Use a different account
             </a>
+            <a href="welcome.php" class="btn btn-link">ScientistCloud home</a>
         </div>
     </div>
 </body>

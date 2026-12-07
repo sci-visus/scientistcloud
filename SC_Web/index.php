@@ -25,12 +25,7 @@ if (!$user) {
         unset($_SESSION['user_name']);
     }
     
-    // Redirect to login if not authenticated
-    // For local development, use /login.php (no /portal/ prefix)
-    // For server, use /portal/login.php
-    $isLocal = (strpos(SC_SERVER_URL, 'localhost') !== false || strpos(SC_SERVER_URL, '127.0.0.1') !== false);
-    $loginPath = $isLocal ? '/login.php' : '/portal/login.php';
-    header('Location: ' . $loginPath);
+    header('Location: welcome.php');
     exit;
 }
 
