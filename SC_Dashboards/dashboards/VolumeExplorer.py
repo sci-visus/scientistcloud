@@ -327,10 +327,21 @@ def _heatmap(image, title, colorscale, vmin, vmax, height=460, x_title="column",
     if zoom:
         # One data step is one pixel on both axes. The browser then sets the
         # figure height so that square box uses the full column width.
+        # scaleanchor clears a heatmap's reversed autorange and draws row 0
+        # at the bottom, so the range is set explicitly: row 0 stays at the top.
         token = str(zoom)
+        rows = int(getattr(image, "shape", (1, 1))[0])
+        cols = int(image.shape[1]) if getattr(image, "ndim", 0) > 1 else 1
         fig.update_layout(uirevision=token)
-        fig.update_xaxes(uirevision=token, constrain="domain")
+        fig.update_xaxes(
+            range=[-0.5, max(cols - 0.5, 0.5)],
+            autorange=False,
+            uirevision=token,
+            constrain="domain",
+        )
         fig.update_yaxes(
+            range=[max(rows - 0.5, 0.5), -0.5],
+            autorange=False,
             uirevision=token,
             scaleanchor="x",
             scaleratio=1,
