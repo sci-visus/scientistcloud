@@ -156,7 +156,7 @@ if ($user) {
         </div>
         <nav class="links" aria-label="More about ScientistCloud">
             <a href="docs.php"><i class="fas fa-book"></i> Documentation</a>
-            <a href="https://www.youtube.com/user/visusllc" target="_blank" rel="noopener"><i class="fab fa-youtube"></i> Videos</a>
+            <a href="https://youtu.be/5DFxVKusfQM" target="_blank" rel="noopener"><i class="fab fa-youtube"></i> Videos</a>
             <a href="mailto:support@visus.net"><i class="fas fa-envelope"></i> support@visus.net</a>
         </nav>
         <section class="grid">
