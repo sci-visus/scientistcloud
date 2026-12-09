@@ -7,11 +7,21 @@ One OpenVisus dataset, one transfer-function window:
 - a coarse vtk.js volume using that same window as opacity
 - a depth image under a line drawn on the slice
 - streamlines when the IDX has a velocity field, seeded on that line
+
+With scientistCloudLib on PYTHONPATH this uses the shared loaders and can
+save a default view. Without it, put SCDash_volume_explorer.py in this
+directory and open an idx directly:
+
+    LOCAL_BASE_DIR=/path/to/data.idx python VolumeExplorer.py
+
+or visit /VolumeExplorer/?uuid=https://host/data.idx
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import sys
 import traceback
 from urllib.parse import parse_qs, unquote
 
@@ -20,48 +30,123 @@ from dash import ALL, Dash, Input, Output, Patch, State, ctx, dcc, html, no_upda
 from flask import Flask, jsonify, request
 import plotly.graph_objects as go
 
-from SCLib_Dashboards.SCDash_openvisus_load import (
-    find_dataset_document,
-    load_dataset_view_prefs,
-    resolve_openvisus_load_target,
-    save_dataset_view_prefs,
-    user_owns_dataset,
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+
+def _import_module(package_name, flat_name):
+    """Package first, then a copy of the module sitting next to this file."""
+    try:
+        return importlib.import_module(package_name)
+    except ImportError:
+        pass
+    try:
+        return importlib.import_module(flat_name)
+    except ImportError:
+        return None
+
+
+_volume_mod = _import_module(
+    "SCLib_Dashboards.SCDash_volume_explorer",
+    "SCDash_volume_explorer",
 )
-from SCLib_Dashboards.SCDash_volume_explorer import (
-    PALETTES,
-    apply_opacity_window,
-    axis_ranges_from_slice_box,
-    compute_streamlines,
-    default_scalar_field,
-    downsample_2d,
-    field_descriptors,
-    find_velocity,
-    AXIS_NAMES,
-    PLANE_NAMES,
-    clamp_layer,
-    finite_minmax,
-    fraction_point,
-    initial_window,
-    layer_count,
-    logic_shape_from_db,
-    logic_window_from_view,
-    map_offset,
-    mask_to_window,
-    orthogonal_axes,
-    palette_family,
-    palette_record,
-    polydata_mesh_state,
-    read_box_volume,
-    read_coarse_volume,
-    read_depth_columns,
-    plane_from_volume,
-    read_plane,
-    read_vector_volume,
-    scalar_histogram,
-    seeds_for_streamlines,
-    sample_curtain,
-    volume_mesh_state,
+if _volume_mod is None:
+    raise ImportError(
+        "Place SCDash_volume_explorer.py next to VolumeExplorer.py, "
+        "or add scientistCloudLib to PYTHONPATH."
+    )
+
+_VOLUME_EXPORTS = (
+    "PALETTES",
+    "AXIS_NAMES",
+    "PLANE_NAMES",
+    "apply_opacity_window",
+    "axis_ranges_from_slice_box",
+    "clamp_layer",
+    "compute_streamlines",
+    "default_scalar_field",
+    "downsample_2d",
+    "field_descriptors",
+    "find_velocity",
+    "finite_minmax",
+    "fraction_point",
+    "initial_window",
+    "layer_count",
+    "logic_shape_from_db",
+    "logic_window_from_view",
+    "map_offset",
+    "mask_to_window",
+    "orthogonal_axes",
+    "palette_family",
+    "palette_record",
+    "plane_from_volume",
+    "polydata_mesh_state",
+    "read_box_volume",
+    "read_coarse_volume",
+    "read_depth_columns",
+    "read_plane",
+    "read_vector_volume",
+    "sample_curtain",
+    "scalar_histogram",
+    "seeds_for_streamlines",
+    "volume_mesh_state",
 )
+globals().update({name: getattr(_volume_mod, name) for name in _VOLUME_EXPORTS})
+
+_portal_mod = _import_module(
+    "SCLib_Dashboards.SCDash_openvisus_load",
+    "SCDash_openvisus_load",
+)
+_USING_SCLIB = _portal_mod is not None and hasattr(_portal_mod, "resolve_openvisus_load_target")
+
+
+class _StandaloneTarget:
+    def __init__(self, load_url):
+        self.load_url = load_url
+
+
+def _standalone_resolve(portal_uuid="", local_dev_path=None, **_ignored):
+    """Open a local idx or a remote idx URL when ScientistCloud is not installed."""
+    if local_dev_path:
+        return _StandaloneTarget(str(local_dev_path))
+    key = str(portal_uuid or "").strip()
+    if key.startswith(("http://", "https://")) or key.endswith(".idx") or os.path.exists(key):
+        return _StandaloneTarget(os.path.abspath(key) if os.path.exists(key) else key)
+    raise RuntimeError(
+        "Pass ?uuid=https://host/data.idx or ?uuid=/path/to/data.idx, or set LOCAL_BASE_DIR."
+    )
+
+
+def _standalone_load_prefs(*_args, **_kwargs):
+    return None
+
+
+def _standalone_save_prefs(*_args, **_kwargs):
+    return False, "Saving a default view needs ScientistCloud."
+
+
+def _standalone_find(*_args, **_kwargs):
+    return None
+
+
+def _standalone_owns(*_args, **_kwargs):
+    return False
+
+
+if _USING_SCLIB:
+    find_dataset_document = _portal_mod.find_dataset_document
+    load_dataset_view_prefs = _portal_mod.load_dataset_view_prefs
+    resolve_openvisus_load_target = _portal_mod.resolve_openvisus_load_target
+    save_dataset_view_prefs = _portal_mod.save_dataset_view_prefs
+    user_owns_dataset = _portal_mod.user_owns_dataset
+else:
+    find_dataset_document = _standalone_find
+    load_dataset_view_prefs = _standalone_load_prefs
+    resolve_openvisus_load_target = _standalone_resolve
+    save_dataset_view_prefs = _standalone_save_prefs
+    user_owns_dataset = _standalone_owns
+    print("[VolumeExplorer] ScientistCloud library not found; opening idx paths and URLs only.")
 
 try:
     import OpenVisus as ov
@@ -85,7 +170,12 @@ except ImportError:
 
 
 PORT = int(os.environ.get("DASHBOARD_PORT", "8065"))
-_LOCAL_DEV = os.getenv("SC_DASHBOARD_LOCAL_DEV", "").lower() in ("1", "true", "yes")
+# Without the library there is no nginx /dashboard prefix, so the page is served
+# at /VolumeExplorer/ the same way a local preview is.
+_LOCAL_DEV = (
+    os.getenv("SC_DASHBOARD_LOCAL_DEV", "").lower() in ("1", "true", "yes")
+    or not _USING_SCLIB
+)
 _LOCAL_DATASET = os.getenv("LOCAL_BASE_DIR", "").strip()
 # The slice follows the quality slider. The 3D read stays at this level:
 # coarser than -6 collapses the depth axis and those samples miss the value window.
@@ -238,7 +328,11 @@ def _open_dataset(search):
         if not name:
             name = os.path.splitext(os.path.basename(local_path))[0]
     elif not uuid:
-        raise RuntimeError("Open a dataset from the ScientistCloud portal.")
+        if _USING_SCLIB:
+            raise RuntimeError("Open a dataset from the ScientistCloud portal.")
+        raise RuntimeError(
+            "Pass ?uuid=https://host/data.idx or ?uuid=/path/to/data.idx, or set LOCAL_BASE_DIR."
+        )
     target = resolve_openvisus_load_target(
         portal_uuid=uuid,
         server=server_flag or "false",
