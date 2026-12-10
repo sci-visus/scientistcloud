@@ -1296,8 +1296,8 @@ body:not(.light-theme) .viewer-container #dashboardFrame {
   }
   
   .upload-progress-widget {
-    right: 12px;
-    width: min(320px, calc(100vw - 24px));
+    width: min(320px, calc(100% - 24px));
+    margin-right: 12px;
   }
 
   .dataset-actions .btn-label {
@@ -1340,14 +1340,16 @@ body:not(.light-theme) .viewer-container #dashboardFrame {
   }
 }
 
-/* Upload Progress Widget — sit left of details pane, not on top of it */
+/* Upload progress sits under the viewer, inside the main column, so it
+   does not cover the dataset table or the administrator page. */
 .upload-progress-widget {
-  position: fixed;
-  bottom: 20px;
-  right: calc(var(--details-width, 320px) + 24px);
-  width: min(350px, calc(100vw - var(--sidebar-width, 280px) - var(--details-width, 320px) - 48px));
+  position: relative;
+  flex: 0 0 auto;
+  align-self: flex-end;
+  width: min(350px, calc(100% - 24px));
   max-height: 400px;
-  z-index: 900;
+  margin: 0 12px 12px auto;
+  z-index: 2;
   box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
   border-radius: 0.5rem;
   overflow: hidden;
@@ -1379,9 +1381,6 @@ body:not(.light-theme) .viewer-container #dashboardFrame {
   border-bottom: none;
 }
 
-body:has(.details.collapsed) .upload-progress-widget {
-  right: 20px;
-}
 
 /* Administrator dashboard (viewer panel) */
 .admin-dashboard {

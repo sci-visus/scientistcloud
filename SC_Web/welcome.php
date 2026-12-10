@@ -147,7 +147,7 @@ if ($user) {
         </div>
         <p class="lede">
             Store and view large scientific datasets in the browser.
-            ScientistCloud streams 2D and 3D multi-resolution data, so you can
+            ScientistCloud streams multi-dimensional (2D, 3D, 4D, etc.) multi-resolution data, so you can
             explore a dataset without downloading the whole file.
         </p>
         <div class="actions">

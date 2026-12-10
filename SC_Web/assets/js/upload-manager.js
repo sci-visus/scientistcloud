@@ -3068,7 +3068,8 @@ class UploadManager {
             </div>
         `;
         
-        document.body.appendChild(widget);
+        const host = document.querySelector('.main') || document.body;
+        host.appendChild(widget);
         this.progressWidget = widget;
     }
 
